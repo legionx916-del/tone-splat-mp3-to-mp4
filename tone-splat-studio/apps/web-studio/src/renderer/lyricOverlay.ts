@@ -187,7 +187,8 @@ export function drawLyricOverlay(
   const fontSize = Math.max(22, size * (layout.lineWidths.length > 2 ? 0.78 : 1));
   const lineHeight = fontSize * spec.lineHeight;
   const lines = layout.lineWidths.length;
-  const centerY = height * (styleId === 'minimal' ? 0.8 : 0.815);
+  const portrait = height > width;
+  const centerY = height * (portrait ? 0.7 : styleId === 'minimal' ? 0.8 : 0.815);
   const topLineY = centerY - ((lines - 1) * lineHeight) / 2;
 
   // Readability scrim under the lyric block: stronger near the text, soft at the top edge.

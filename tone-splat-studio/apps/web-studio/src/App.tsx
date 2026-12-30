@@ -2,7 +2,14 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
   activeWordAt,
   applyPreset,
+  arrangeClipsToBeats,
   cloneProject,
+  detectBeats,
+  ensureTimeline,
+  EXPORT_PRESETS,
+  placeClipAt,
+  sectionEnergyAt,
+  timelineId,
   createStudioProject,
   exportLyricsJson,
   formatLrc,
@@ -24,6 +31,8 @@ import {
   type LyricsTrack,
   type StudioProject,
   type StudioPreset,
+  type TimelineClip,
+  type TimelineState,
 } from '@tonesplat/engine-core';
 import { AnalysisClient, refreshActiveWords } from './audio/analysis';
 import {
@@ -39,17 +48,18 @@ import {
 import { ExportError, exportProjectToMp4, type ExportProgress, type ExportResult } from './export/exporter';
 import { applyTranscription, TRANSCRIPTION_MODELS, TranscriptionClient, type TranscriptionProgress } from './lyrics/transcription';
 import { cameraSnapshotCanvas, loadRuntimeAssets, prepareArtwork, type RuntimeAssets } from './renderer/impastoAssets';
-import { StudioRenderer } from './renderer/StudioRenderer';
+import { StudioRenderer, type ClipSource } from './renderer/StudioRenderer';
 import { exportProjectBundle, hasAllAssets, importProjectBundle, loadAssetBlobMap, loadProjectLocal, persistImportedBundle, saveProjectLocal } from './storage/bundle';
 import { getAsset, kvGet, kvSet, putAsset, putImmutableAsset } from './storage/db';
 import { BrandMark, Icon } from './ui/icons';
 import { LayerInspector } from './ui/LayerInspector';
 import { NewProjectForm, type NewProjectInput } from './ui/NewProjectForm';
+import { TimelinePanel } from './ui/TimelinePanel';
 import { Waveform, formatTime } from './ui/Waveform';
 
-type LeftTab = 'media' | 'lyrics' | 'looks';
+type LeftTab = 'media' | 'timeline' | 'lyrics' | 'looks';
 type RightTab = 'layers' | 'export';
-type MobileView = 'stage' | 'source' | 'lyrics' | 'looks' | 'layers' | 'export';
+type MobileView = 'stage' | 'source' | 'timeline' | 'lyrics' | 'looks' | 'layers' | 'export';
 
 interface AnalysisCache {
   audioRef: string;
@@ -81,6 +91,7 @@ const OUTPUT_FORMATS = [
   { id: 'portrait-1080', label: '9:16 · 1080×1920', width: 1080, height: 1920, aspect: '9:16' as const },
   { id: 'square-1080', label: '1:1 · 1080×1080', width: 1080, height: 1080, aspect: '1:1' as const },
   { id: 'classic-43', label: '4:3 · 1440×1080', width: 1440, height: 1080, aspect: '4:3' as const },
+  { id: 'feed-45', label: '4:5 · 1080×1350', width: 1080, height: 1350, aspect: '4:5' as const },
 ];
 
 const MAX_PREVIEW_SIDE = 1280;
@@ -255,6 +266,11 @@ export default function App() {
   const analysisClientRef = useRef<AnalysisClient | null>(null);
   const transcriptionClientRef = useRef<TranscriptionClient | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
+  const clipSourcesRef = useRef(new Map<string, ClipSource>());
+  const clipVideosRef = useRef(new Map<string, HTMLVideoElement>());
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recordChunksRef = useRef<Blob[]>([]);
+  const recordSectionRef = useRef<{ startSec: number; endSec: number; replaceClipId: string | null } | null>(null);
   const bootedRef = useRef(false);
 
   const [project, setProject] = useState<StudioProject | null>(null);
@@ -263,6 +279,8 @@ export default function App() {
   const [audioBuffer, setAudioBuffer] = useState<AudioBuffer | null>(null);
   const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
   const [analysisMeta, setAnalysisMeta] = useState<{ bpm: number } | null>(null);
+  const analysisMetaRef = useRef<{ bpm: number } | null>(null);
+  analysisMetaRef.current = analysisMeta;
   const [artworkUrl, setArtworkUrl] = useState('');
   const [snapshotUrl, setSnapshotUrl] = useState('');
   const [snapshotVersion, setSnapshotVersion] = useState(0);
@@ -287,6 +305,10 @@ export default function App() {
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
   const [exportError, setExportError] = useState<ExportErrorState | null>(null);
+  const [clipThumbs, setClipThumbs] = useState<Record<string, string>>({});
+  const [cameraFacing, setCameraFacing] = useState<'user' | 'environment'>('user');
+  const [isRecording, setIsRecording] = useState(false);
+  const [countdown, setCountdown] = useState(0);
 
   // Refs must always point at the newest committed state before effects or rAF callbacks run.
   projectRef.current = project;
@@ -363,7 +385,8 @@ export default function App() {
       lastCameraLiveRef.current = false;
       cameraUploadDirtyRef.current = false;
     }
-    r.renderFrame(f, p, { exported: false });
+    syncClipVideos(f.timeSec);
+    r.renderFrame(f, p, { exported: false, bpm: analysisMetaRef.current?.bpm ?? 120, energy: sectionEnergyAt(framesRef.current, p.fps, f.timeSec) });
   }
 
   async function startPlayback(fromFrame: number): Promise<void> {
@@ -480,7 +503,7 @@ export default function App() {
   // Camera live state mirrors the ref for UI badges.
   const [cameraLiveUi, setCameraLiveUi] = useState(false);
 
-  async function startCamera(): Promise<void> {
+  async function startCamera(facing: 'user' | 'environment' = cameraFacing): Promise<void> {
     setCameraError(null);
     if (!navigator.mediaDevices?.getUserMedia) {
       setCameraError('This browser cannot access a camera here. Use HTTPS or localhost and allow camera permission.');
@@ -489,7 +512,7 @@ export default function App() {
     try {
       haltCamera();
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+        video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
         audio: false,
       });
       cameraStreamRef.current = stream;
@@ -586,6 +609,7 @@ export default function App() {
       const size = previewSizeFor(p);
       renderer.setSize(size.w, size.h);
       renderer.setArtwork({ artwork: a.artwork, height: a.height, normal: a.normal, pin: a.pin, artworkAspect: a.artwork.width / a.artwork.height });
+      renderer.setTimelineClips(clipSourcesRef.current);
       cameraUploadDirtyRef.current = true;
       lastCameraLiveRef.current = false;
       renderer.resetFeedback();
@@ -693,8 +717,12 @@ export default function App() {
     setAnalysisMeta({ bpm });
     currentFrameRef.current = idx;
     setCurrentFrame(idx);
+    const readyTimeline = ensureTimeline(ready.timeline, ready.durationSec);
+    if (!readyTimeline.beats.length) readyTimeline.beats = detectBeats(loadedFrames, ready.fps);
+    ready.timeline = readyTimeline;
     projectRef.current = ready;
     setProject(ready);
+    void loadTimelineClipSources(ready);
     setCameraLiveUi(false);
     cameraUploadDirtyRef.current = true;
     lastCameraLiveRef.current = false;
@@ -830,6 +858,7 @@ export default function App() {
       setAnalysisMeta({ bpm: analysis.bpm });
       currentFrameRef.current = 0;
       setCurrentFrame(0);
+      nextProject.timeline = { ...ensureTimeline(nextProject.timeline, nextProject.durationSec), beats: detectBeats(analysis.frames, chosenFps) };
       projectRef.current = nextProject;
       setProject(nextProject);
       const artUrl = URL.createObjectURL(files.artwork);
@@ -1064,6 +1093,214 @@ export default function App() {
     } finally {
       setBusy(null);
     }
+  }
+
+
+  // ---- timeline: photos, video, camera takes, effects ----
+  function currentTimeline(): TimelineState {
+    const p = projectRef.current;
+    return ensureTimeline(p?.timeline, p?.durationSec ?? 1);
+  }
+
+  function setTimeline(next: TimelineState): void {
+    updateProject((draft) => { draft.timeline = next; });
+  }
+
+  function syncClipVideos(timeSec: number): void {
+    const p = projectRef.current;
+    if (!p) return;
+    const timeline = ensureTimeline(p.timeline, p.durationSec);
+    for (const clip of timeline.clips) {
+      if (clip.mediaType !== 'video') continue;
+      const video = clipVideosRef.current.get(clip.assetRef);
+      if (!video) continue;
+      const active = timeSec >= clip.startSec && timeSec < clip.endSec;
+      if (active) {
+        const target = (clip.sourceStartSec ?? 0) + (timeSec - clip.startSec);
+        if (Math.abs(video.currentTime - target) > 0.35) video.currentTime = Math.min(target, Math.max(0, video.duration - 0.01));
+        if (isPlayingRef.current && video.paused) void video.play().catch(() => undefined);
+        if (!isPlayingRef.current && !video.paused) video.pause();
+      } else if (!video.paused) video.pause();
+    }
+  }
+
+  async function registerClipSource(ref: string, blob: Blob, mediaType: 'image' | 'video'): Promise<void> {
+    if (clipSourcesRef.current.has(ref)) return;
+    if (mediaType === 'video') {
+      const video = document.createElement('video');
+      video.muted = true; video.playsInline = true; video.preload = 'auto';
+      video.src = URL.createObjectURL(blob);
+      await new Promise<void>((resolve, reject) => {
+        video.onloadedmetadata = () => resolve();
+        video.onerror = () => reject(new Error('That video could not be decoded in this browser.'));
+      });
+      clipVideosRef.current.set(ref, video);
+      clipSourcesRef.current.set(ref, { source: video, aspect: video.videoWidth / Math.max(1, video.videoHeight), isVideo: true });
+    } else {
+      const bitmap = await createImageBitmap(blob);
+      clipSourcesRef.current.set(ref, { source: bitmap, aspect: bitmap.width / Math.max(1, bitmap.height) });
+      const url = URL.createObjectURL(blob);
+      setClipThumbs((old) => ({ ...old, [ref]: url }));
+    }
+    rendererRef.current?.setTimelineClips(clipSourcesRef.current);
+  }
+
+  async function loadTimelineClipSources(project: StudioProject): Promise<void> {
+    const timeline = ensureTimeline(project.timeline, project.durationSec);
+    for (const clip of timeline.clips) {
+      if (clipSourcesRef.current.has(clip.assetRef)) continue;
+      try {
+        const record = await getAsset(clip.assetRef);
+        if (record) await registerClipSource(clip.assetRef, record.blob, clip.mediaType ?? 'image');
+      } catch (err) { console.warn('Clip source failed to load', clip.assetRef, err); }
+    }
+    rendererRef.current?.setTimelineClips(clipSourcesRef.current);
+  }
+
+  async function addClipFiles(files: File[], mediaType: 'image' | 'video'): Promise<void> {
+    const p = projectRef.current;
+    if (!p) return;
+    try {
+      const timeline = currentTimeline();
+      const playheadSec = currentFrameRef.current / p.fps;
+      let cursor = playheadSec;
+      const newClips: TimelineClip[] = [];
+      for (const file of files) {
+        const bytes = await file.arrayBuffer();
+        const sha = await sha256Hex(bytes);
+        const ext = mediaType === 'video'
+          ? (file.type.includes('mp4') ? 'mp4' : 'webm')
+          : extensionForImageMime(file.type, file.name);
+        const ref = `clips/${sha}.${ext}`;
+        await putImmutableAsset({ ref, blob: file, mime: file.type || (mediaType === 'video' ? 'video/webm' : 'image/jpeg'), size: file.size, sha256: sha, createdAt: new Date().toISOString(), immutable: true, kind: 'clip' });
+        await registerClipSource(ref, file, mediaType);
+        let clip: TimelineClip = {
+          id: timelineId('clip'), assetRef: ref, name: file.name.replace(/\.[^.]+$/, '').slice(0, 40) || (mediaType === 'video' ? 'Video' : 'Photo'),
+          startSec: cursor, endSec: Math.min(p.durationSec, cursor + 4),
+          layer: timeline.clips.length + newClips.length,
+          transition: 'fade', transitionSec: 0.6, opacity: 1, scale: 1, mediaType, sourceStartSec: 0,
+        };
+        if (mediaType === 'video') {
+          const video = clipVideosRef.current.get(ref);
+          const len = video && Number.isFinite(video.duration) ? Math.min(video.duration, p.durationSec - cursor) : 4;
+          clip = { ...clip, endSec: Math.min(p.durationSec, cursor + Math.max(0.5, len)) };
+        } else {
+          clip = placeClipAt(clip, cursor, timeline.beats, timeline.snapToBeats, p.durationSec);
+        }
+        newClips.push(clip);
+        cursor = clip.endSec;
+        if (cursor >= p.durationSec - 0.1) break;
+      }
+      setTimeline({ ...timeline, clips: [...timeline.clips, ...newClips] });
+      setToast({ kind: 'success', message: `Added ${newClips.length} ${mediaType === 'video' ? 'video clip' : 'photo'}${newClips.length > 1 ? 's' : ''} at ${formatTime(playheadSec)}.`, recovery: isPlayingRef.current ? 'Added live while the song plays. Drag it on the timeline to move it.' : 'Placed at the playhead section. Drag to move, drag edges to trim.' });
+      drawFrame(currentFrameRef.current);
+    } catch (err) {
+      setToast({ kind: 'error', message: 'That file could not be added.', recovery: err instanceof Error ? err.message : 'Try a JPG/PNG photo or MP4/WebM video.' });
+    }
+  }
+
+  function flipCamera(): void {
+    const next = cameraFacing === 'user' ? 'environment' : 'user';
+    setCameraFacing(next);
+    if (cameraOnRef.current) void startCamera(next);
+  }
+
+  async function recordSection(replaceClip: TimelineClip | null): Promise<void> {
+    const p = projectRef.current;
+    const canvas = previewCanvasRef.current;
+    if (!p || !canvas) return;
+    if (!cameraOnRef.current) { setCameraError('Start the camera first, then record this section.'); return; }
+    if (typeof MediaRecorder === 'undefined' || !canvas.captureStream) {
+      setCameraError('This browser cannot record the preview canvas. Use recent Chrome or Edge on Android/desktop.');
+      return;
+    }
+    const timeline = currentTimeline();
+    const startSec = replaceClip ? replaceClip.startSec : currentFrameRef.current / p.fps;
+    const nextCut = timeline.beats.find((b) => b.timeSec > startSec + 2)?.timeSec;
+    const endSec = replaceClip ? replaceClip.endSec : Math.min(p.durationSec, nextCut ?? startSec + 15);
+    haltPlayback();
+    seekTo(Math.round(startSec * p.fps));
+    for (let n = 3; n >= 1; n--) {
+      setCountdown(n);
+      await new Promise((r) => setTimeout(r, 700));
+    }
+    setCountdown(0);
+    try {
+      const stream = canvas.captureStream(30);
+      const mime = ['video/webm;codecs=vp9', 'video/webm', 'video/mp4'].find((m) => MediaRecorder.isTypeSupported(m)) ?? '';
+      const recorder = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 8_000_000 } : undefined);
+      recordChunksRef.current = [];
+      recorder.ondataavailable = (e) => { if (e.data.size) recordChunksRef.current.push(e.data); };
+      recorder.onstop = () => { void finishRecording(); };
+      recorderRef.current = recorder;
+      recordSectionRef.current = { startSec, endSec, replaceClipId: replaceClip?.id ?? null };
+      recorder.start(250);
+      setIsRecording(true);
+      await startPlayback(Math.round(startSec * p.fps));
+      const stopCheck = window.setInterval(() => {
+        const current = projectRef.current;
+        if (!current || !recorderRef.current) { window.clearInterval(stopCheck); return; }
+        if (currentFrameRef.current / current.fps >= endSec || !isPlayingRef.current) {
+          window.clearInterval(stopCheck);
+          stopRecording();
+        }
+      }, 200);
+    } catch (err) {
+      setCameraError(err instanceof Error ? err.message : 'Recording could not start.');
+      setIsRecording(false);
+    }
+  }
+
+  function stopRecording(): void {
+    haltPlayback();
+    const recorder = recorderRef.current;
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+    recorderRef.current = null;
+    setIsRecording(false);
+  }
+
+  async function finishRecording(): Promise<void> {
+    const p = projectRef.current;
+    const section = recordSectionRef.current;
+    recordSectionRef.current = null;
+    if (!p || !section || !recordChunksRef.current.length) return;
+    try {
+      const type = recordChunksRef.current[0].type || 'video/webm';
+      const blob = new Blob(recordChunksRef.current, { type });
+      recordChunksRef.current = [];
+      const sha = await sha256Hex(await blob.arrayBuffer());
+      const ref = `clips/${sha}.${type.includes('mp4') ? 'mp4' : 'webm'}`;
+      await putImmutableAsset({ ref, blob, mime: type, size: blob.size, sha256: sha, createdAt: new Date().toISOString(), immutable: true, kind: 'clip' });
+      await registerClipSource(ref, blob, 'video');
+      const timeline = currentTimeline();
+      const take: TimelineClip = {
+        id: timelineId('clip'), assetRef: ref, name: `Camera take ${formatTime(section.startSec)}`,
+        startSec: section.startSec, endSec: section.endSec,
+        layer: timeline.clips.length, transition: 'fade', transitionSec: 0.4,
+        opacity: 1, scale: 1, mediaType: 'video', sourceStartSec: 0,
+      };
+      const clips = section.replaceClipId
+        ? timeline.clips.map((c) => (c.id === section.replaceClipId ? { ...take, id: c.id, layer: c.layer } : c))
+        : [...timeline.clips, take];
+      setTimeline({ ...timeline, clips });
+      setToast({ kind: 'success', message: section.replaceClipId ? 'Section retaken — the rest of your video is untouched.' : 'Take landed on the timeline at that section.', recovery: 'Export MP4 bakes the take with the song, liquid, and effects.' });
+      seekTo(Math.round(section.startSec * p.fps));
+    } catch (err) {
+      setToast({ kind: 'error', message: 'The take could not be saved.', recovery: err instanceof Error ? err.message : 'Try recording the section again.' });
+    }
+  }
+
+  function handleExportPreset(presetId: string): void {
+    const preset = EXPORT_PRESETS.find((x) => x.id === presetId);
+    if (!preset) return;
+    const formatId = preset.id === 'tiktok-reels-shorts' ? 'portrait-1080'
+      : preset.id === 'youtube' ? 'landscape-1080'
+      : preset.id === 'square' ? 'square-1080' : 'feed-45';
+    updateProject((draft) => {
+      const next = applyOutputGeometry(draft, formatId, draft.fps);
+      next.timeline = { ...ensureTimeline(draft.timeline, draft.durationSec), exportPresetId: presetId };
+      return next;
+    });
   }
 
   // ---- project bundles ----
@@ -1313,6 +1550,7 @@ export default function App() {
         <aside className="panel left-panel">
           <div className="panel-tabs" role="tablist" aria-label="Source panels">
             <button type="button" role="tab" aria-selected={activeLeftTab === 'media'} className={activeLeftTab === 'media' ? 'is-active' : ''} onClick={() => { setActiveLeftTab('media'); setMobileView('source'); }}>Source</button>
+            <button type="button" role="tab" aria-selected={activeLeftTab === 'timeline'} className={activeLeftTab === 'timeline' ? 'is-active' : ''} onClick={() => { setActiveLeftTab('timeline'); setMobileView('timeline'); }}>Timeline</button>
             <button type="button" role="tab" aria-selected={activeLeftTab === 'lyrics'} className={activeLeftTab === 'lyrics' ? 'is-active' : ''} onClick={() => { setActiveLeftTab('lyrics'); setMobileView('lyrics'); }}>Lyrics {track.events.length > 0 && <span className="tab-count">{track.events.length}</span>}</button>
             <button type="button" role="tab" aria-selected={activeLeftTab === 'looks'} className={activeLeftTab === 'looks' ? 'is-active' : ''} onClick={() => { setActiveLeftTab('looks'); setMobileView('looks'); }}>Looks</button>
           </div>
@@ -1370,6 +1608,29 @@ export default function App() {
                   </div>
                 </section>
               </div>
+            )}
+
+            {activeLeftTab === 'timeline' && (
+              <TimelinePanel
+                timeline={ensureTimeline(p.timeline, p.durationSec)}
+                durationSec={p.durationSec}
+                playheadSec={currentFrame / p.fps}
+                isPlaying={isPlaying}
+                thumbs={clipThumbs}
+                onChange={setTimeline}
+                onSeek={(sec) => seekTo(Math.round(sec * p.fps))}
+                onAddPhotos={(files) => void addClipFiles(files, 'image')}
+                onAddVideos={(files) => void addClipFiles(files, 'video')}
+                onDetectBeats={() => { const t = currentTimeline(); setTimeline({ ...t, beats: detectBeats(framesRef.current, p.fps) }); }}
+                onArrangeToBeats={() => { const t = currentTimeline(); setTimeline({ ...t, clips: arrangeClipsToBeats(t.clips, t.beats, t.cutMode, p.durationSec) }); }}
+                onExportPreset={handleExportPreset}
+                camera={{
+                  live: cameraLiveUi, facing: cameraFacing, recording: isRecording, countdown, error: cameraError,
+                  onStart: () => void startCamera(), onStop: stopCamera, onFlip: flipCamera,
+                  onRecordSection: () => void recordSection(null), onStopRecording: stopRecording,
+                  onRetake: (clip) => void recordSection(clip),
+                }}
+              />
             )}
 
             {activeLeftTab === 'lyrics' && (
@@ -1707,6 +1968,7 @@ export default function App() {
         {([
           ['stage', 'Stage', 'film'],
           ['source', 'Source', 'music'],
+          ['timeline', 'Timeline', 'film'],
           ['lyrics', 'Lyrics', 'mic'],
           ['looks', 'Looks', 'sparkles'],
           ['layers', 'Layers', 'sliders'],
@@ -1720,6 +1982,7 @@ export default function App() {
             onClick={() => {
               setMobileView(view);
               if (view === 'source') setActiveLeftTab('media');
+              else if (view === 'timeline') setActiveLeftTab('timeline');
               else if (view === 'lyrics' || view === 'looks') setActiveLeftTab(view);
               if (view === 'layers' || view === 'export') setActiveRightTab(view);
             }}

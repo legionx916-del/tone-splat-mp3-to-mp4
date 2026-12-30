@@ -1,4 +1,5 @@
 import { createBaseLayers, createBuiltInPresets } from './presets';
+import { defaultTimeline, ensureTimeline, validateTimeline } from './timeline';
 import { ptsUs, totalFrames } from './timing';
 import {
   BAND_SOURCES,
@@ -16,6 +17,7 @@ import {
   type Resolution,
   type StudioPreset,
   type StudioProject,
+  type TimelineState,
 } from './types';
 
 export const EFFECT_KINDS: readonly EffectKind[] = [
@@ -58,12 +60,14 @@ export interface CreateProjectInput {
   lyricsTrack?: LyricsTrack;
   presets?: StudioPreset[];
   seed?: number;
+  timeline?: TimelineState;
 }
 
 export function aspectFromResolution(width: number, height: number): AspectRatio {
   if (width === height) return '1:1';
   if (width > height) return Math.abs(width / height - 16 / 9) < 0.02 ? '16:9' : '16:9';
-  return height / width > 1.5 ? '9:16' : '4:3';
+  if (height / width > 1.5) return '9:16';
+  return Math.abs(width / height - 4 / 5) < 0.02 ? '4:5' : '4:3';
 }
 
 export function createStudioProject(input: CreateProjectInput): StudioProject {
@@ -101,6 +105,7 @@ export function createStudioProject(input: CreateProjectInput): StudioProject {
     presets,
     activePresetId: presets[0]?.id ?? 'ember-bloom',
     exportSettings: { ...DEFAULT_EXPORT_SETTINGS, width: resolution.width, height: resolution.height },
+    timeline: input.timeline ?? defaultTimeline(frameCount / fps),
     createdAt: now,
     updatedAt: now,
   };
@@ -249,6 +254,7 @@ export function validateProject(value: unknown): ValidationResult {
     }
   }
   if (!Array.isArray(p.presets) || p.presets.length === 0) errors.push('presets must be a non-empty array');
+  if (typeof p.durationSec === 'number') errors.push(...validateTimeline(p.timeline, p.durationSec));
   return { ok: errors.length === 0, errors };
 }
 
@@ -264,5 +270,6 @@ export function rehydrateProject(raw: unknown): StudioProject {
   next.frameIndex = Math.max(0, Math.min(next.frameCount - 1, Math.round(next.frameIndex)));
   next.ptsUs = ptsUs(next.frameIndex, next.fps);
   next.durationSec = next.frameCount / next.fps;
+  next.timeline = ensureTimeline(next.timeline, next.durationSec);
   return next;
 }

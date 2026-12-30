@@ -11,6 +11,9 @@ uniform sampler2D uPinMask;
 uniform sampler2D uCamera;
 uniform sampler2D uLyrics;
 uniform sampler2D uPrev;
+uniform sampler2D uClipA;
+uniform sampler2D uClipB;
+uniform sampler2D uOverlay;
 
 uniform vec2 uResolution;
 uniform float uTime;
@@ -43,6 +46,19 @@ uniform vec4 uLyricParams;    // opacity, highlight, 0, 0
 uniform vec4 uEmission;
 uniform vec4 uEmissionParams; // hueShift, saturation, contrast, glow
 uniform vec4 uEmissionTint;   // rgb tint, a = 0
+// Timeline: photo/video clips, stacked beat effects, liquid mirror.
+uniform vec4 uClipMix;    // hasA, hasB, transitionCode, progress
+uniform vec4 uClipParams; // opacityA, opacityB, scaleA, scaleB
+uniform vec2 uClipAspects;
+uniform vec4 uBands;      // bass, mids, highs, transient (same analysis preview + export)
+uniform vec4 uFxA;        // liquidMirror, drizzle, bubbles, beatPulse
+uniform vec4 uFxB;        // shake, glitch, filmGrain, vignette
+uniform vec4 uFxC;        // lightLeak, sparkles, kaleidoscope, neonGlow
+uniform vec4 uFxD;        // splatBurst, blur, sharpen, 0
+uniform vec4 uGrades;     // warm, cold, noir, vivid
+uniform vec4 uFxBeat;     // beat envelopes: liquid, drizzle, bubbles, pulse
+uniform vec4 uFxBeatB;    // beat envelopes: shake, glitch, splatBurst, sparkles
+uniform int uHasOverlay;
 
 out vec4 outColor;
 const float PI = 3.141592653589793;
@@ -96,9 +112,60 @@ vec3 hueRotate(vec3 color, float angle) {
   return color * c + cross(k, color) * s + k * dot(k, color) * (1.0 - c);
 }
 
+
+float liquidHeight(vec2 p, float time) {
+  // Bass waves roll, mids flow sideways, highs add fine shimmer ripples.
+  float h = 0.0;
+  h += sin(p.x * 9.0 + time * (1.2 + uBands.y * 2.0)) * (0.35 + uBands.x * 0.9);
+  h += sin(p.y * 12.0 - time * (1.6 + uBands.y * 2.6) + p.x * 4.0) * (0.3 + uBands.x * 0.7);
+  h += sin((p.x + p.y) * 22.0 + time * (2.4 + uBands.z * 4.0)) * (0.12 + uBands.z * 0.35);
+  float rr = length(p - 0.5);
+  h += sin(rr * 46.0 - time * 7.0) * exp(-rr * 2.6) * (uBands.w * 1.4 + uFxBeat.x * 0.5);
+  return h;
+}
+
+vec3 clipSample(sampler2D tex, vec2 uv, float texAspect, float aspect, float scale, vec2 refr) {
+  vec2 cuv = (uv - 0.5) / max(scale, 0.05) + 0.5;
+  return texture(tex, clamp(coverUV(cuv, texAspect, aspect) + refr, 0.001, 0.999)).rgb;
+}
+
+float drizzleLayer(vec2 uv, float scale, float speed, float density, float time) {
+  vec2 st = vec2(uv.x * scale * 1.6, uv.y * scale * 0.22);
+  vec2 cell = floor(st);
+  float rnd = hash21(cell);
+  if (rnd > density) return 0.0;
+  vec2 cellUv = fract(st);
+  float fall = fract(cellUv.y + time * speed * (0.7 + rnd) + rnd * 7.0);
+  float xDist = abs(cellUv.x - 0.5 + (rnd - 0.5) * 0.35 + uv.y * 0.06);
+  float streak = smoothstep(0.045, 0.0, xDist);
+  float head = smoothstep(0.0, 0.05, fall) * smoothstep(0.42, 0.0, fall);
+  return streak * head;
+}
+
 void main() {
   vec2 uv = gl_FragCoord.xy / uResolution;
   float aspect = uResolution.x / max(uResolution.y, 1.0);
+  // Kaleidoscope mirror-fold, beat pulse zoom, shake, glitch slice offset.
+  if (uFxC.z > 0.001) {
+    vec2 kp = uv - 0.5;
+    float ka = atan(kp.y, kp.x);
+    float kr = length(kp);
+    float seg = TAU / 6.0;
+    ka = abs(mod(ka, seg) - seg * 0.5);
+    vec2 folded = vec2(cos(ka), sin(ka)) * kr + 0.5;
+    uv = mix(uv, folded, clamp(uFxC.z, 0.0, 1.0));
+  }
+  float pulseZoom = 1.0 - uFxA.w * (0.02 + 0.09 * uFxBeat.w);
+  uv = (uv - 0.5) * pulseZoom + 0.5;
+  if (uFxB.x > 0.001) {
+    float sh = uFxB.x * (0.002 + 0.014 * uFxBeatB.x);
+    uv += vec2(hash11(uFrameIndex * 1.37) - 0.5, hash11(uFrameIndex * 2.91 + 4.0) - 0.5) * sh;
+  }
+  if (uFxB.y > 0.001) {
+    float row = floor(uv.y * 28.0);
+    float slice = step(1.0 - uFxB.y * (0.12 + 0.5 * uFxBeatB.y), hash11(row + floor(uFrameIndex * 0.5) * 7.0));
+    uv.x += slice * (hash11(row * 3.1 + uFrameIndex) - 0.5) * 0.09 * uFxB.y;
+  }
   float minDim = min(uResolution.x, uResolution.y);
   vec2 baseUV = clamp(coverUV(uv, uSourceAspect, aspect), 0.001, 0.999);
   float time = uTime;
@@ -178,6 +245,19 @@ void main() {
     }
   }
 
+  // ---- Liquid mirror: music moves the surface (bass waves, mids flow, highs shimmer) ----
+  vec2 liquidGrad = vec2(0.0);
+  float liquidH = 0.0;
+  if (uFxA.x > 0.001) {
+    vec2 lp = vec2(uv.x * aspect, uv.y);
+    float e = 0.012;
+    liquidH = liquidHeight(lp, time);
+    liquidGrad = vec2(liquidHeight(lp + vec2(e, 0.0), time) - liquidH,
+                      liquidHeight(lp + vec2(0.0, e), time) - liquidH) / e;
+    float liquidAmp = uFxA.x * (0.0016 + 0.005 * uBands.x + 0.0035 * uBands.w + 0.002 * uFxBeat.x);
+    disp += liquidGrad * liquidAmp * 0.14;
+  }
+
   // ---- Base artwork sample (read-only source texture) ----
   vec2 finalUV = clamp(baseUV + disp, 0.001, 0.999);
   vec3 col = uHasArtwork == 1 ? texture(uSource, finalUV).rgb : vec3(0.0);
@@ -252,6 +332,144 @@ void main() {
     }
   }
 
+
+  // ---- Timeline photo/video clips (mixed image, video, camera takes) ----
+  if (uClipMix.x > 0.5 || uClipMix.y > 0.5) {
+    vec2 refr = disp * 0.7;
+    vec3 colA = uClipMix.x > 0.5 ? clipSample(uClipA, uv, uClipAspects.x, aspect, uClipParams.z, refr) : col;
+    float opA = uClipMix.x > 0.5 ? clamp(uClipParams.x, 0.0, 1.0) : 0.0;
+    vec3 clipCol = mix(col, colA, opA);
+    if (uClipMix.y > 0.5) {
+      int tCode = int(uClipMix.z + 0.5);
+      float prog = clamp(uClipMix.w, 0.0, 1.0);
+      vec2 uvB = uv;
+      float scaleB = uClipParams.w;
+      float mask = prog;
+      if (tCode == 2) { uvB.x += (1.0 - prog) * 0.85; mask = smoothstep(0.0, 0.25, prog + uv.x * 0.0) * step(uv.x, prog * 1.15); }
+      if (tCode == 3) { scaleB *= mix(1.35, 1.0, prog); mask = prog; }
+      if (tCode == 4) {
+        float n = hash21(floor(uv * vec2(26.0 * aspect, 26.0)));
+        float splatR = length((uv - 0.5) * vec2(aspect, 1.0));
+        mask = smoothstep(prog * 1.25, prog * 1.25 - 0.22, splatR + (n - 0.5) * 0.34);
+      }
+      vec3 colB = clipSample(uClipB, uvB, uClipAspects.y, aspect, scaleB, refr);
+      clipCol = mix(clipCol, colB, clamp(mask, 0.0, 1.0) * clamp(uClipParams.y, 0.0, 1.0));
+    }
+    col = clipCol;
+    // Liquid specular shimmer over the photo surface, highs sparkle.
+    if (uFxA.x > 0.001) {
+      float spec = pow(clamp(0.5 + liquidGrad.x * 0.16 + liquidGrad.y * 0.1, 0.0, 1.0), 7.0);
+      col += vec3(0.75, 0.88, 1.0) * spec * uFxA.x * (0.05 + 0.22 * uBands.z + 0.12 * uFxBeat.x);
+    }
+  } else if (uFxA.x > 0.001) {
+    float spec = pow(clamp(0.5 + liquidGrad.x * 0.16 + liquidGrad.y * 0.1, 0.0, 1.0), 7.0);
+    col += vec3(0.75, 0.88, 1.0) * spec * uFxA.x * (0.04 + 0.18 * uBands.z + 0.1 * uFxBeat.x);
+  }
+
+  // ---- Drizzle rain: streak layers + sliding drops, surging on the beat ----
+  if (uFxA.y > 0.001) {
+    float surge = 0.55 + 0.9 * uFxBeat.y + 0.5 * uBands.w;
+    float rain = 0.0;
+    rain += drizzleLayer(uv, 64.0, 1.5 * surge, 0.42, time) * 0.3;
+    rain += drizzleLayer(uv + 0.13, 42.0, 2.2 * surge, 0.5, time) * 0.5;
+    rain += drizzleLayer(uv + 0.31, 26.0, 3.1 * surge, 0.4, time) * 0.75;
+    vec2 dropGrid = vec2(uv.x * aspect, uv.y) * 14.0;
+    vec2 dropCell = floor(dropGrid);
+    vec2 dropJitter = hash22(dropCell + 3.7);
+    float slide = fract(time * (0.05 + 0.12 * surge) * (0.5 + dropJitter.y) + dropJitter.x * 9.0);
+    vec2 dropPos = (dropCell + vec2(0.25 + dropJitter.x * 0.5, 1.0 - slide)) / 14.0;
+    float dropDist = length(vec2(uv.x * aspect, uv.y) - dropPos);
+    float drop = smoothstep(0.016, 0.004, dropDist) * step(0.45, dropJitter.y);
+    col += vec3(0.72, 0.84, 1.0) * clamp(rain, 0.0, 1.0) * uFxA.y * 0.5;
+    col += vec3(0.85, 0.93, 1.0) * drop * uFxA.y * (0.35 + 0.4 * uFxBeat.y);
+  }
+
+  // ---- Bubbles: rise, wobble, swell/pop on the bass, fresnel thin-film rim ----
+  if (uFxA.z > 0.001) {
+    vec2 bp = vec2(uv.x * aspect, uv.y);
+    vec3 bubbleCol = vec3(0.0);
+    for (int i = 0; i < 22; i++) {
+      float fi = float(i);
+      float h1 = hash11(fi * 12.9 + 1.0);
+      float h2 = hash11(fi * 78.2 + 4.0);
+      float h3 = hash11(fi * 37.7 + 9.0);
+      float rise = fract(time * (0.03 + 0.05 * h3) * (1.0 + 0.8 * uBands.y) + h2 * 11.0);
+      float pop = smoothstep(0.0, 0.08, rise) * (1.0 - smoothstep(0.9, 0.98, rise));
+      vec2 centre = vec2((h1 + 0.03 * sin(time * (1.4 + h3) + fi * 2.1)) * aspect, rise * 1.16 - 0.08);
+      float radius = (0.014 + 0.045 * h3) * (1.0 + 0.55 * uBands.x + 0.4 * uFxBeat.z) * pop;
+      float d = length(bp - centre);
+      if (d < radius && radius > 0.001) {
+        float ndv = sqrt(max(0.0, 1.0 - (d / radius) * (d / radius)));
+        float fresnel = pow(1.0 - ndv, 2.4);
+        vec3 film = 0.5 + 0.5 * cos(TAU * (fresnel * 1.6 + time * 0.05 + vec3(0.0, 0.33, 0.67)));
+        float rim = smoothstep(radius, radius * 0.82, d) * smoothstep(radius * 0.45, radius, d);
+        float shine = smoothstep(radius * 0.34, 0.0, length(bp - centre - vec2(-0.34, 0.36) * radius));
+        bubbleCol += (film * (fresnel * 0.85 + rim * 0.5) + vec3(1.0) * shine * 0.8) * pop;
+      }
+    }
+    col += bubbleCol * uFxA.z * 0.75;
+  }
+
+  // ---- Sparkles, light leak, neon edges, splat burst ----
+  if (uFxC.y > 0.001) {
+    vec2 sp = vec2(uv.x * aspect, uv.y) * 34.0;
+    vec2 cell = floor(sp);
+    vec2 jitter = hash22(cell + 8.1);
+    float twinkle = pow(0.5 + 0.5 * sin(time * (2.0 + jitter.x * 4.0) + jitter.y * TAU), 6.0);
+    float star = smoothstep(0.09, 0.0, length(fract(sp) - jitter)) * twinkle;
+    col += vec3(1.0, 0.92, 0.75) * star * uFxC.y * (0.5 + 0.9 * uFxBeatB.w + 0.6 * uBands.z);
+  }
+  if (uFxC.x > 0.001) {
+    vec2 leakPos = vec2(0.85 + 0.18 * sin(time * 0.23), 0.9);
+    float leak = exp(-length((uv - leakPos) * vec2(aspect, 1.0)) * 2.4);
+    col += vec3(1.0, 0.52, 0.24) * leak * uFxC.x * (0.35 + 0.3 * uBands.y);
+  }
+  if (uFxC.w > 0.001) {
+    float e0 = texture(uPinMask, clamp(baseUV, 0.0, 1.0)).r;
+    float ex = texture(uPinMask, clamp(baseUV + vec2(0.004, 0.0), 0.0, 1.0)).r;
+    float ey = texture(uPinMask, clamp(baseUV + vec2(0.0, 0.004), 0.0, 1.0)).r;
+    float edge = clamp((abs(ex - e0) + abs(ey - e0)) * 7.0 + e0 * 0.35, 0.0, 1.0);
+    vec3 neon = mix(vec3(0.15, 0.9, 1.0), vec3(1.0, 0.25, 0.75), 0.5 + 0.5 * sin(time * 0.7 + uv.y * 4.0));
+    col += neon * edge * uFxC.w * (0.35 + 0.55 * uBands.z);
+  }
+  if (uFxD.x > 0.001) {
+    vec2 gp = vec2(uv.x * aspect, uv.y) * 9.0;
+    vec2 cell = floor(gp);
+    float burst = uFxBeatB.z;
+    float dots = 0.0;
+    for (int i = 0; i < 4; i++) {
+      vec2 jitter = hash22(cell + float(i) * 13.7);
+      float rr = length(fract(gp) - jitter);
+      dots += smoothstep(0.16 + 0.2 * burst, 0.02, rr) * step(0.55, jitter.x);
+    }
+    col = mix(col, vec3(1.0, 0.42, 0.18), clamp(dots, 0.0, 1.0) * uFxD.x * burst * 0.75);
+  }
+
+  // ---- Blur / sharpen from source neighbours ----
+  if (uFxD.y > 0.001 || uFxD.z > 0.001) {
+    vec2 px = vec2(1.5 / uResolution.x, 1.5 / uResolution.y);
+    vec3 avg = (texture(uSource, clamp(finalUV + vec2(px.x, 0.0), 0.0, 1.0)).rgb
+      + texture(uSource, clamp(finalUV - vec2(px.x, 0.0), 0.0, 1.0)).rgb
+      + texture(uSource, clamp(finalUV + vec2(0.0, px.y), 0.0, 1.0)).rgb
+      + texture(uSource, clamp(finalUV - vec2(0.0, px.y), 0.0, 1.0)).rgb) * 0.25;
+    col = mix(col, avg, clamp(uFxD.y, 0.0, 1.0) * 0.65);
+    col += (col - avg) * clamp(uFxD.z, 0.0, 1.0) * 1.4;
+  }
+
+  // ---- Glitch RGB split ----
+  if (uFxB.y > 0.001) {
+    float split = 0.004 * uFxB.y * (0.4 + uFxBeatB.y);
+    col.r = mix(col.r, texture(uSource, clamp(finalUV + vec2(split, 0.0), 0.0, 1.0)).r, 0.65);
+    col.b = mix(col.b, texture(uSource, clamp(finalUV - vec2(split, 0.0), 0.0, 1.0)).b, 0.65);
+  }
+
+  // ---- Colour grades ----
+  float lumG = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  col = mix(col, col * vec3(1.14, 1.0, 0.82) + vec3(0.03, 0.01, 0.0), clamp(uGrades.x, 0.0, 1.0));
+  col = mix(col, col * vec3(0.84, 0.96, 1.16) + vec3(0.0, 0.01, 0.04), clamp(uGrades.y, 0.0, 1.0));
+  col = mix(col, vec3((lumG - 0.5) * 1.25 + 0.5), clamp(uGrades.z, 0.0, 1.0));
+  col = mix(col, mix(vec3(lumG), col, 1.55), clamp(uGrades.w, 0.0, 1.0));
+
   // ---- Colour emission and grade (LayerModulation: colorEmission) ----
   float emissionGate = smoothstep(0.0, 0.015, uEmission.x);
   float gradeMix = emissionGate * clamp(0.45 + uEmission.x, 0.0, 1.0);
@@ -276,11 +494,18 @@ void main() {
     col = mix(col, ly.rgb, clamp(ly.a * lyricOpacity, 0.0, 1.0));
   }
 
+  // ---- Text / sticker overlays ----
+  if (uHasOverlay == 1) {
+    vec4 ov = texture(uOverlay, uv);
+    col = mix(col, ov.rgb, clamp(ov.a, 0.0, 1.0));
+  }
+
   // Vignette, deterministic grain, soft shoulder, clamp. Never a screen capture.
   float vig = smoothstep(1.25, 0.35, length((uv - 0.5) * vec2(aspect, 1.0)));
   col *= mix(0.93, 1.03, vig);
+  col *= 1.0 - clamp(uFxB.w, 0.0, 1.0) * (1.0 - vig) * 0.85;
   float grain = (hash21(gl_FragCoord.xy + vec2(uFrameIndex * 0.37, uGlobalSeed * 0.013)) - 0.5) * 0.014;
-  col += grain;
+  col += grain + (hash21(gl_FragCoord.xy + vec2(uFrameIndex * 0.91, 7.0)) - 0.5) * 0.09 * clamp(uFxB.z, 0.0, 1.0);
   col = max(col, vec3(0.0));
   vec3 over = max(col - 0.75, vec3(0.0));
   col = min(col, vec3(0.75)) + 0.25 * (1.0 - exp(-over / 0.25));
