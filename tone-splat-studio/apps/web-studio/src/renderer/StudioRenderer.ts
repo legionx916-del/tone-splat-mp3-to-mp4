@@ -1,5 +1,9 @@
 import {
+  activeClipsAt,
   BLEND_MODE_CODES,
+  ensureTimeline,
+  resolveTimelineEffects,
+  TRANSITION_CODES,
   histogramFromRgba,
   numParam,
   resolveLayerModulation,
@@ -12,6 +16,7 @@ import {
 } from '@tonesplat/engine-core';
 import { STUDIO_FRAGMENT_SHADER, STUDIO_VERTEX_SHADER } from './shaders';
 import { drawLyricOverlay } from './lyricOverlay';
+import { drawOverlays } from './overlay';
 
 export interface RendererArtwork {
   artwork: TexImageSource;
@@ -21,8 +26,12 @@ export interface RendererArtwork {
   artworkAspect: number;
 }
 
+export interface ClipSource { source: TexImageSource; aspect: number; isVideo?: boolean }
+
 export interface RenderOptions {
   exported?: boolean;
+  bpm?: number;
+  energy?: number;
   /** Extra preview frames can skip re-uploading static camera snapshots. */
   updateCamera?: { source: TexImageSource | null; aspect: number };
 }
@@ -35,6 +44,8 @@ const UNIFORM_NAMES = [
   'uSplat', 'uSplatParams', 'uSplatExtra', 'uParticles', 'uParticleParams',
   'uFeedback', 'uFeedbackParams', 'uCameraMod', 'uCameraParams',
   'uLyricsMod', 'uLyricParams', 'uEmission', 'uEmissionParams', 'uEmissionTint',
+  'uClipA', 'uClipB', 'uOverlay', 'uClipMix', 'uClipParams', 'uClipAspects', 'uBands',
+  'uFxA', 'uFxB', 'uFxC', 'uFxD', 'uGrades', 'uFxBeat', 'uFxBeatB', 'uHasOverlay',
 ] as const;
 
 type UniformName = (typeof UNIFORM_NAMES)[number];
@@ -69,6 +80,16 @@ export class StudioRenderer {
   private pinTex: WebGLTexture;
   private cameraTex: WebGLTexture;
   private lyricsTex: WebGLTexture;
+  private clipATex: WebGLTexture;
+  private clipBTex: WebGLTexture;
+  private overlayTex: WebGLTexture;
+  private clipSources = new Map<string, ClipSource>();
+  private uploadedClipA = '';
+  private uploadedClipB = '';
+  private overlayCanvas: HTMLCanvasElement;
+  private overlayCtx: CanvasRenderingContext2D;
+  private overlayKey = '';
+  private hasOverlay = false;
   private targets: Array<{ fbo: WebGLFramebuffer; tex: WebGLTexture }> = [];
   private writeIndex = 0;
 
@@ -92,6 +113,10 @@ export class StudioRenderer {
     const lctx = this.lyricCanvas.getContext('2d');
     if (!lctx) throw new Error('2D canvas is unavailable for lyric burn-in.');
     this.lyricCtx = lctx;
+    this.overlayCanvas = document.createElement('canvas');
+    const octx = this.overlayCanvas.getContext('2d');
+    if (!octx) throw new Error('2D canvas is unavailable for overlays.');
+    this.overlayCtx = octx;
 
     const gl = canvas.getContext('webgl2', {
       alpha: false,
@@ -138,8 +163,11 @@ export class StudioRenderer {
     this.pinTex = this.createTexture();
     this.cameraTex = this.createTexture();
     this.lyricsTex = this.createTexture();
+    this.clipATex = this.createTexture();
+    this.clipBTex = this.createTexture();
+    this.overlayTex = this.createTexture();
     // Default 1x1 transparent/black textures keep sampler bindings complete before assets load.
-    for (const tex of [this.cameraTex, this.lyricsTex]) {
+    for (const tex of [this.cameraTex, this.lyricsTex, this.clipATex, this.clipBTex, this.overlayTex]) {
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
     }
@@ -156,6 +184,9 @@ export class StudioRenderer {
     gl.uniform1i(this.uniforms.get('uCamera') ?? null, 4);
     gl.uniform1i(this.uniforms.get('uLyrics') ?? null, 5);
     gl.uniform1i(this.uniforms.get('uPrev') ?? null, 6);
+    gl.uniform1i(this.uniforms.get('uClipA') ?? null, 7);
+    gl.uniform1i(this.uniforms.get('uClipB') ?? null, 8);
+    gl.uniform1i(this.uniforms.get('uOverlay') ?? null, 9);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
     this.setSize(1280, 720);
@@ -211,6 +242,9 @@ export class StudioRenderer {
     this.lyricCanvas.width = w;
     this.lyricCanvas.height = h;
     this.lyricKey = '';
+    this.overlayCanvas.width = w;
+    this.overlayCanvas.height = h;
+    this.overlayKey = '';
     const gl = this.gl;
     for (const target of this.targets) {
       gl.deleteFramebuffer(target.fbo);
@@ -239,6 +273,13 @@ export class StudioRenderer {
     this.uploadTexture(this.cameraTex, source);
     this.cameraAspect = aspect;
     this.hasCamera = true;
+  }
+
+  /** Photo/video clip sources by assetRef, shared by preview and export. */
+  setTimelineClips(sources: Map<string, ClipSource>): void {
+    this.clipSources = sources;
+    this.uploadedClipA = '';
+    this.uploadedClipB = '';
   }
 
   hasCameraSource(): boolean {
@@ -357,6 +398,12 @@ export class StudioRenderer {
     gl.bindTexture(gl.TEXTURE_2D, this.lyricsTex);
     gl.activeTexture(gl.TEXTURE6);
     gl.bindTexture(gl.TEXTURE_2D, prev.tex);
+    gl.activeTexture(gl.TEXTURE7);
+    gl.bindTexture(gl.TEXTURE_2D, this.clipATex);
+    gl.activeTexture(gl.TEXTURE8);
+    gl.bindTexture(gl.TEXTURE_2D, this.clipBTex);
+    gl.activeTexture(gl.TEXTURE9);
+    gl.bindTexture(gl.TEXTURE_2D, this.overlayTex);
 
     const locRes = this.uniforms.get('uResolution');
     if (locRes) gl.uniform2f(locRes, this.width, this.height);
@@ -416,6 +463,43 @@ export class StudioRenderer {
     this.vec4('uEmissionParams', numParam(asDef(em), 'hueShift', 0.05), numParam(asDef(em), 'saturation', 1.08), numParam(asDef(em), 'contrast', 1.06), numParam(asDef(em), 'glow', 0.42));
     this.vec4('uEmissionTint', numParam(asDef(em), 'tintR', 1), numParam(asDef(em), 'tintG', 0.46), numParam(asDef(em), 'tintB', 0.24), 0);
 
+    // ---- Timeline clips, stacked effects, liquid mirror ----
+    const timeline = ensureTimeline(project.timeline, project.durationSec);
+    const pair = activeClipsAt(timeline.clips, frame.timeSec);
+    const srcA = pair.current ? this.clipSources.get(pair.current.assetRef) : undefined;
+    const srcB = pair.next ? this.clipSources.get(pair.next.assetRef) : undefined;
+    const uploadClip = (tex: WebGLTexture, clip: typeof pair.current, src: ClipSource | undefined, slot: 'A' | 'B') => {
+      if (!clip || !src) return;
+      const videoTime = src.isVideo && src.source instanceof HTMLVideoElement ? src.source.currentTime.toFixed(3) : '';
+      const key = `${clip.assetRef}@${videoTime}`;
+      if (slot === 'A' && key !== this.uploadedClipA) { this.uploadTexture(tex, src.source); this.uploadedClipA = key; }
+      if (slot === 'B' && key !== this.uploadedClipB) { this.uploadTexture(tex, src.source); this.uploadedClipB = key; }
+    };
+    uploadClip(this.clipATex, pair.current, srcA, 'A');
+    uploadClip(this.clipBTex, pair.next, srcB, 'B');
+    this.vec4('uClipMix', srcA ? 1 : 0, srcB ? 1 : 0, TRANSITION_CODES[pair.transition], pair.progress);
+    this.vec4('uClipParams', pair.current?.opacity ?? 1, pair.next?.opacity ?? 1, pair.current?.scale ?? 1, pair.next?.scale ?? 1);
+    const locAspects = this.uniforms.get('uClipAspects');
+    if (locAspects) gl.uniform2f(locAspects, srcA?.aspect ?? 1, srcB?.aspect ?? 1);
+    this.vec4('uBands', frame.bass, frame.mids, frame.highs, frame.transient);
+    const energy = options.energy ?? Math.min(1, frame.rms * 0.7 + frame.bass * 0.3);
+    const fx = resolveTimelineEffects(timeline, frame.timeSec, frame, options.bpm ?? 120, energy);
+    const v = fx.values; const b = fx.beat;
+    this.vec4('uFxA', v.liquidMirror ?? 0, v.drizzle ?? 0, v.bubbles ?? 0, v.beatPulse ?? 0);
+    this.vec4('uFxB', v.shake ?? 0, v.glitch ?? 0, v.filmGrain ?? 0, v.vignette ?? 0);
+    this.vec4('uFxC', v.lightLeak ?? 0, v.sparkles ?? 0, v.kaleidoscope ?? 0, v.neonGlow ?? 0);
+    this.vec4('uFxD', v.splatBurst ?? 0, v.blur ?? 0, v.sharpen ?? 0, 0);
+    this.vec4('uGrades', v.gradeWarm ?? 0, v.gradeCold ?? 0, v.gradeNoir ?? 0, v.gradeVivid ?? 0);
+    this.vec4('uFxBeat', b.liquidMirror ?? 0, b.drizzle ?? 0, b.bubbles ?? 0, b.beatPulse ?? 0);
+    this.vec4('uFxBeatB', b.shake ?? 0, b.glitch ?? 0, b.splatBurst ?? 0, b.sparkles ?? 0);
+    const overlayResult = drawOverlays(this.overlayCanvas, this.overlayCtx, timeline.overlays, frame.timeSec);
+    this.hasOverlay = overlayResult.hasContent;
+    if (this.hasOverlay && overlayResult.key !== this.overlayKey) {
+      this.overlayKey = overlayResult.key;
+      this.uploadTexture(this.overlayTex, this.overlayCanvas);
+    }
+    this.int('uHasOverlay', this.hasOverlay ? 1 : 0);
+
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
     // Present the written target to the canvas (visible preview or CanvasSource capture).
@@ -449,7 +533,7 @@ export class StudioRenderer {
       gl.deleteFramebuffer(target.fbo);
       gl.deleteTexture(target.tex);
     }
-    for (const tex of [this.sourceTex, this.heightTex, this.normalTex, this.pinTex, this.cameraTex, this.lyricsTex]) gl.deleteTexture(tex);
+    for (const tex of [this.sourceTex, this.heightTex, this.normalTex, this.pinTex, this.cameraTex, this.lyricsTex, this.clipATex, this.clipBTex, this.overlayTex]) gl.deleteTexture(tex);
     gl.deleteProgram(this.program);
     gl.deleteVertexArray(this.vao);
   }

@@ -8,3 +8,4 @@ export * from './lyrics';
 export * from './presets';
 export * from './project';
 export * from './histogram';
+export * from './timeline';

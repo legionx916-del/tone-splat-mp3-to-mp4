@@ -361,3 +361,65 @@ describe('histogram parity helper', () => {
     expect(compareHistograms(ha, histogramFromRgba(c, 16)).ok).toBe(false);
   });
 });
+
+import {
+  activeClipsAt, arrangeClipsToBeats, beatEnvelope, createTimelineEffect, defaultTimeline,
+  detectBeats, exportDurationSec, placeClipAt, resolveTimelineEffects, splitClip, validateTimeline,
+  type TimelineClip,
+} from '../src/index';
+
+describe('song-first timeline', () => {
+  const clip = (id: string, startSec: number, endSec: number): TimelineClip => ({
+    id, assetRef: `clips/${id}.jpg`, name: id, startSec, endSec, layer: 0,
+    transition: 'fade', transitionSec: 0.5, opacity: 1, scale: 1, mediaType: 'image',
+  });
+
+  it('defaults liquid mirror on and validates', () => {
+    const t = defaultTimeline(30);
+    expect(t.effects[0].kind).toBe('liquidMirror');
+    expect(t.effects[0].enabled).toBe(true);
+    expect(validateTimeline(t, 30)).toEqual([]);
+    expect(validateTimeline({ ...t, clips: [clip('a', 5, 4)] }, 30).length).toBeGreaterThan(0);
+  });
+
+  it('detects beats from beatPhase wraps and arranges clips on bars', () => {
+    const frames = Array.from({ length: 240 }, (_, i) => ({
+      timeSec: i / 30, frameIndex: i, bass: 0.5, mids: 0.4, highs: 0.3, rms: 0.5,
+      transient: i % 15 === 0 ? 0.9 : 0.1, beatPhase: (i % 15) / 15, activeWordIndex: -1,
+    }));
+    const beats = detectBeats(frames, 30);
+    expect(beats.length).toBeGreaterThan(10);
+    const arranged = arrangeClipsToBeats([clip('a', 0, 1), clip('b', 0, 1)], beats, 'bar', 8);
+    expect(arranged[0].startSec).toBe(0);
+    expect(arranged[1].startSec).toBeGreaterThan(0);
+    expect(arranged[1].endSec).toBe(8);
+  });
+
+  it('places at playhead snapped, splits video with source offset, transitions', () => {
+    const beats = [{ id: 'b1', timeSec: 4, source: 'auto' as const, strength: 1 }];
+    const placed = placeClipAt(clip('a', 0, 1), 3.95, beats, true, 30);
+    expect(placed.startSec).toBe(4);
+    const video = { ...clip('v', 2, 10), mediaType: 'video' as const, sourceStartSec: 1 };
+    const parts = splitClip(video, 6);
+    expect(parts).toHaveLength(2);
+    expect(parts[1].sourceStartSec).toBe(5);
+    const pair = activeClipsAt([clip('a', 0, 4), clip('b', 4, 8)], 4.25);
+    expect(pair.current?.id).toBe('a');
+    expect(pair.next?.id).toBe('b');
+    expect(pair.progress).toBeCloseTo(0.5);
+  });
+
+  it('stacks effects with own beat envelopes and section scaling', () => {
+    const t = defaultTimeline(30);
+    t.effects.push(createTimelineEffect('drizzle', 0, 30), createTimelineEffect('bubbles', 0, 30));
+    const frame = { timeSec: 1, frameIndex: 30, bass: 0.8, mids: 0.5, highs: 0.4, rms: 0.7, transient: 0.9, beatPhase: 0.02, activeWordIndex: -1 };
+    const resolved = resolveTimelineEffects(t, 1, frame, 120, 1);
+    expect(resolved.values.liquidMirror).toBeGreaterThan(0);
+    expect(resolved.values.drizzle).toBeGreaterThan(0);
+    expect(resolved.values.bubbles).toBeGreaterThan(0);
+    expect(beatEnvelope(0, 0.5, 12)).toBe(1);
+    expect(beatEnvelope(0.5, 0.5, 12)).toBeLessThan(beatEnvelope(0.5, 0.5, 2));
+    expect(exportDurationSec('15', 90)).toBe(15);
+    expect(exportDurationSec('whole', 90)).toBe(90);
+  });
+});

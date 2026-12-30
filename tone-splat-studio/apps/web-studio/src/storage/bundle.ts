@@ -15,6 +15,7 @@ export function collectAssetRefs(project: StudioProject): string[] {
     project.audioSidecarRef,
   ];
   if (project.cameraSnapshotRef) refs.push(project.cameraSnapshotRef);
+  for (const clip of project.timeline?.clips ?? []) refs.push(clip.assetRef);
   return [...new Set(refs)];
 }
 
@@ -22,6 +23,7 @@ function kindForRef(project: StudioProject, ref: string): AssetMeta['kind'] {
   if (ref === project.sourceArtworkRef) return 'artwork';
   if (ref === project.audioSidecarRef) return 'audio';
   if (ref === project.cameraSnapshotRef) return 'camera';
+  if ((project.timeline?.clips ?? []).some((c) => c.assetRef === ref)) return 'clip';
   return 'derived';
 }
 
@@ -81,8 +83,12 @@ export async function importProjectBundle(data: ArrayBuffer | Uint8Array): Promi
     if (ref === project.audioSidecarRef && sha256 !== project.audioSha256) {
       throw new Error('Audio hash mismatch: sidecar audio bytes do not match audioSha256.');
     }
-    const mime =
-      ref === project.sourceArtworkRef || ref === project.cameraSnapshotRef
+    const clip = (project.timeline?.clips ?? []).find((c) => c.assetRef === ref);
+    const mime = clip
+      ? clip.mediaType === 'video'
+        ? ref.endsWith('.mp4') ? 'video/mp4' : 'video/webm'
+        : ref.endsWith('.png') ? 'image/png' : ref.endsWith('.webp') ? 'image/webp' : 'image/jpeg'
+      : ref === project.sourceArtworkRef || ref === project.cameraSnapshotRef
         ? ref.endsWith('.png') ? 'image/png' : ref.endsWith('.webp') ? 'image/webp' : 'image/jpeg'
         : ref === project.audioSidecarRef
           ? project.audioMime

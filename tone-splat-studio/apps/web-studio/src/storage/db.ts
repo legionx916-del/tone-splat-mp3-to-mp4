@@ -12,7 +12,7 @@ export interface AssetMeta {
   sha256?: string;
   createdAt: string;
   immutable: boolean;
-  kind: 'artwork' | 'audio' | 'derived' | 'camera';
+  kind: 'artwork' | 'audio' | 'derived' | 'camera' | 'clip';
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;

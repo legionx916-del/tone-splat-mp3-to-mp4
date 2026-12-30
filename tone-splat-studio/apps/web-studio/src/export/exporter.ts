@@ -13,9 +13,13 @@ import {
   canEncodeVideo,
 } from 'mediabunny';
 import {
+  activeClipsAt,
   activeWordAt,
   auditFrameTimestamps,
+  ensureTimeline,
+  exportDurationSec,
   ptsUs,
+  sectionEnergyAt,
   type AudioFeatureFrame,
   type LyricsTrack,
   type StudioProject,
@@ -25,7 +29,7 @@ import { AnalysisClient } from '../audio/analysis';
 import { decodeAudioBlob, downmixAudioBuffer } from '../audio/decoder';
 import { loadAssetBlobMap } from '../storage/bundle';
 import { loadRuntimeAssets } from '../renderer/impastoAssets';
-import { StudioRenderer } from '../renderer/StudioRenderer';
+import { StudioRenderer, type ClipSource } from '../renderer/StudioRenderer';
 
 export type ExportPhase =
   | 'decoding'
@@ -153,8 +157,9 @@ function fittedFrames(raw: AudioFeatureFrame[], project: StudioProject, lyrics: 
 export async function exportProjectToMp4(project: StudioProject, options: ExportOptions): Promise<ExportResult> {
   const started = performance.now();
   const { signal, onProgress } = options;
-  const N = project.frameCount;
   const fps = project.fps;
+  const timeline = ensureTimeline(project.timeline, project.durationSec);
+  const N = Math.min(project.frameCount, Math.max(1, Math.round(exportDurationSec(timeline.lengthMode, project.durationSec) * fps)));
   const width = project.exportSettings.width;
   const height = project.exportSettings.height;
   const assetBlobs: Record<string, Blob> = {};
@@ -249,6 +254,31 @@ export async function exportProjectToMp4(project: StudioProject, options: Export
     renderer.setSize(width, height);
     renderer.setArtwork({ artwork: runtime.artwork, height: runtime.height, normal: runtime.normal, pin: runtime.pin, artworkAspect: runtime.artwork.width / runtime.artwork.height });
     renderer.setCamera(runtime.camera, runtime.camera ? runtime.camera.width / runtime.camera.height : 4 / 3);
+    const clipSources = new Map<string, ClipSource>();
+    const clipVideos = new Map<string, HTMLVideoElement>();
+    for (const clip of timeline.clips) {
+      if (clipSources.has(clip.assetRef)) continue;
+      const blob = assetBlobs[clip.assetRef];
+      if (!blob) throw new ExportError('RENDERER', `Timeline clip asset is missing: ${clip.name}`, 'Re-add the photo or video clip, then export again.');
+      if (clip.mediaType === 'video') {
+        const video = document.createElement('video');
+        video.muted = true;
+        video.playsInline = true;
+        video.preload = 'auto';
+        video.src = URL.createObjectURL(blob);
+        await new Promise<void>((resolve, reject) => {
+          video.onloadedmetadata = () => resolve();
+          video.onerror = () => reject(new ExportError('RENDERER', `Video clip could not be decoded: ${clip.name}`, 'Re-import the video clip in MP4 or WebM, then export again.'));
+        });
+        clipVideos.set(clip.assetRef, video);
+        clipSources.set(clip.assetRef, { source: video, aspect: video.videoWidth / Math.max(1, video.videoHeight), isVideo: true });
+      } else {
+        const bitmap = await createImageBitmap(blob);
+        ownedBitmaps.push(bitmap);
+        clipSources.set(clip.assetRef, { source: bitmap, aspect: bitmap.width / Math.max(1, bitmap.height) });
+      }
+    }
+    renderer.setTimelineClips(clipSources);
     renderer.resetFeedback();
 
     const target = new BufferTarget();
@@ -272,7 +302,17 @@ export async function exportProjectToMp4(project: StudioProject, options: Export
 
     report('encoding-audio', 0, 0.1, 'Encoding the decoded audio track to AAC at its original timing…');
     try {
-      await audioSource.add(audioBuffer);
+      const exportSec = N / fps;
+      let audioToEncode = audioBuffer;
+      if (exportSec < audioBuffer.duration - 0.01) {
+        const ctx = new OfflineAudioContext(audioBuffer.numberOfChannels, Math.ceil(exportSec * audioBuffer.sampleRate), audioBuffer.sampleRate);
+        const trimmed = ctx.createBuffer(audioBuffer.numberOfChannels, Math.ceil(exportSec * audioBuffer.sampleRate), audioBuffer.sampleRate);
+        for (let ch = 0; ch < audioBuffer.numberOfChannels; ch++) {
+          trimmed.copyToChannel(audioBuffer.getChannelData(ch).subarray(0, trimmed.length), ch);
+        }
+        audioToEncode = trimmed;
+      }
+      await audioSource.add(audioToEncode);
       await audioSource.close();
       audioSource = null;
     } catch (err) {
@@ -287,7 +327,22 @@ export async function exportProjectToMp4(project: StudioProject, options: Export
       const pts = ptsUs(i, fps);
       submittedPtsUs[i] = pts;
       try {
-        renderer.renderFrame(frame, project, { exported: true });
+        const pair = activeClipsAt(timeline.clips, frame.timeSec);
+        for (const clip of [pair.current, pair.next]) {
+          if (!clip || clip.mediaType !== 'video') continue;
+          const video = clipVideos.get(clip.assetRef);
+          if (!video) continue;
+          const target = (clip.sourceStartSec ?? 0) + Math.max(0, frame.timeSec - clip.startSec);
+          if (Math.abs(video.currentTime - target) > 0.001) {
+            await new Promise<void>((resolve) => {
+              const done = () => { video.removeEventListener('seeked', done); resolve(); };
+              video.addEventListener('seeked', done);
+              video.currentTime = Math.min(target, Math.max(0, video.duration - 0.001));
+              setTimeout(done, 250);
+            });
+          }
+        }
+        renderer.renderFrame(frame, project, { exported: true, bpm: analysis.bpm, energy: sectionEnergyAt(frames, fps, frame.timeSec) });
         await videoSource.add(pts / 1_000_000, 1 / fps);
       } catch (err) {
         throw new ExportError('ENCODE', `Encoder stopped at frame ${i} (${pts} µs): ${err instanceof Error ? err.message : String(err)}`, 'The encoder failed mid-render. Free memory, keep the tab in front, lower the resolution, and run export again.');

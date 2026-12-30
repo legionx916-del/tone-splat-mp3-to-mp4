@@ -81,7 +81,7 @@ export interface Resolution {
   height: number;
 }
 
-export type AspectRatio = '16:9' | '9:16' | '1:1' | '4:3';
+export type AspectRatio = '16:9' | '9:16' | '1:1' | '4:3' | '4:5';
 
 export interface DerivedAssetRefs {
   heightMapRef: string;
@@ -94,6 +94,76 @@ export interface StudioPreset {
   name: string;
   builtIn: boolean;
   layers: LayerDefinition[];
+}
+
+export type TransitionKind = 'cut' | 'fade' | 'slide' | 'zoom' | 'splatWipe';
+export type CutMode = 'beat' | 'twoBeats' | 'bar' | 'bigMoments';
+export type LengthMode = '15' | '30' | '60' | 'whole';
+export type TimelineEffectKind =
+  | 'beatPulse' | 'shake' | 'glitch' | 'filmGrain' | 'vignette' | 'lightLeak'
+  | 'sparkles' | 'kaleidoscope' | 'neonGlow' | 'splatBurst' | 'blur' | 'sharpen'
+  | 'liquidMirror' | 'drizzle' | 'bubbles'
+  | 'gradeWarm' | 'gradeCold' | 'gradeNoir' | 'gradeVivid';
+
+export interface TimelineClip {
+  id: string;
+  assetRef: string;
+  name: string;
+  startSec: number;
+  endSec: number;
+  layer: number;
+  transition: TransitionKind;
+  transitionSec: number;
+  opacity: number;
+  scale: number;
+  /** image photo, or video (camera performance take). Defaults to image. */
+  mediaType?: 'image' | 'video';
+  /** Offset into a recorded video clip where this timeline window starts. */
+  sourceStartSec?: number;
+}
+
+export interface TimelineEffect {
+  id: string;
+  kind: TimelineEffectKind;
+  intensity: number;
+  startSec: number;
+  endSec: number;
+  enabled: boolean;
+  /** Per-effect beat envelope decay: higher = snappier hit on the beat. */
+  beatDecay: number;
+}
+
+export type OverlayKind = 'text' | 'star' | 'bolt' | 'splat' | 'ring';
+export interface TimelineOverlay {
+  id: string;
+  kind: OverlayKind;
+  text: string;
+  startSec: number;
+  endSec: number;
+  x: number;
+  y: number;
+  size: number;
+  color: string;
+}
+
+export interface BeatMarker {
+  id: string;
+  timeSec: number;
+  source: 'auto' | 'manual';
+  strength: number;
+}
+
+/** Song-first timeline: the song defines length; photos/effects/overlays sit on it. */
+export interface TimelineState {
+  clips: TimelineClip[];
+  effects: TimelineEffect[];
+  overlays: TimelineOverlay[];
+  beats: BeatMarker[];
+  cutMode: CutMode;
+  lengthMode: LengthMode;
+  snapToBeats: boolean;
+  sectionIntensity: boolean;
+  exportPresetId: string;
 }
 
 export interface ExportSettings {
@@ -131,6 +201,8 @@ export interface StudioProject {
   presets: StudioPreset[];
   activePresetId: string;
   exportSettings: ExportSettings;
+  /** Optional for projects saved before the timeline existed; rehydrate fills it. */
+  timeline?: TimelineState;
   createdAt: string;
   updatedAt: string;
 }
