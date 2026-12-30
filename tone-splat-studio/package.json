@@ -1,0 +1,25 @@
+{
+  "name": "tone-splat-studio",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Tone-Splat MP3 to MP4 — dual-platform AI music-to-MP4 production studio",
+  "workspaces": [
+    "packages/*",
+    "apps/web-studio"
+  ],
+  "scripts": {
+    "dev": "npm run dev -w @tonesplat/web-studio",
+    "build": "npm run build -w @tonesplat/web-studio",
+    "preview": "npm run preview -w @tonesplat/web-studio",
+    "test": "npm run test -w @tonesplat/engine-core && npm run test -w @tonesplat/web-studio",
+    "test:core": "npm run test -w @tonesplat/engine-core",
+    "fixture:artwork": "tsx scripts/generate-parity-artwork.ts",
+    "typecheck": "npm run typecheck -w @tonesplat/engine-core && npm run typecheck -w @tonesplat/web-studio"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "tsx": "^4.23.18"
+  }
+}

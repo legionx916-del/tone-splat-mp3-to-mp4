@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tone-Splat parity fixture generator</title>
+    <style>
+      body { margin: 0; background: #0e0b12; color: #f7eedf; font: 14px/1.5 ui-monospace, monospace; }
+      main { max-width: 980px; margin: 0 auto; padding: 24px; }
+      canvas { width: 100%; max-width: 640px; aspect-ratio: 16 / 9; border: 1px solid #443; border-radius: 8px; display: block; margin: 16px 0; }
+      button, a { background: #ff6a3d; color: #1a0d08; border: 0; border-radius: 8px; padding: 10px 16px; font-weight: 700; cursor: pointer; margin-right: 8px; text-decoration: none; }
+      pre { white-space: pre-wrap; word-break: break-all; background: #1a1622; padding: 12px; border-radius: 8px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Shader parity fixture generator</h1>
+      <p>Renders the canonical fixture frame with the WebGL2 renderer and builds <code>shader-parity-histogram.json</code> for the Android instrumentation test. Dev tool only; it is not part of the production bundle.</p>
+      <canvas id="preview" width="640" height="360"></canvas>
+      <p><button id="download" disabled>Download shader-parity-histogram.json</button></p>
+      <pre id="log">Starting…</pre>
+    </main>
+    <script type="module" src="/src/tools/parityFixture.ts"></script>
+  </body>
+</html>

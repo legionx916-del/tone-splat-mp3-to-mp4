@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tonesplat.studio/schemas/studio-project.v1.schema.json",
+  "title": "Tone-Splat Studio Project v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format", "title", "fps", "sampleRate", "frameCount", "durationSec", "frameIndex", "ptsUs",
+    "resolution", "aspectRatio", "seed", "sourceArtworkRef", "sourceArtworkSha256", "derivedAssets",
+    "audioSidecarRef", "audioSha256", "audioMime", "artworkMime", "cameraSnapshotRef", "layers",
+    "lyricsTrack", "presets", "activePresetId", "exportSettings", "createdAt", "updatedAt"
+  ],
+  "properties": {
+    "format": { "const": "studio-project.v1" },
+    "title": { "type": "string", "minLength": 1 },
+    "fps": { "type": "integer", "minimum": 1, "maximum": 120, "description": "Integer output frame rate. 180s @ 60fps = 10800 frames." },
+    "sampleRate": { "type": "integer", "minimum": 8000 },
+    "frameCount": { "type": "integer", "minimum": 1 },
+    "durationSec": { "type": "number", "exclusiveMinimum": 0 },
+    "frameIndex": { "type": "integer", "minimum": 0 },
+    "ptsUs": { "type": "integer", "minimum": 0, "description": "floor(frameIndex * 1_000_000 / fps)" },
+    "resolution": {
+      "type": "object", "additionalProperties": false, "required": ["width", "height"],
+      "properties": { "width": { "type": "integer", "minimum": 16 }, "height": { "type": "integer", "minimum": 16 } }
+    },
+    "aspectRatio": { "enum": ["16:9", "9:16", "1:1", "4:3"] },
+    "seed": { "type": "integer" },
+    "sourceArtworkRef": { "type": "string", "pattern": "^[A-Za-z0-9._/-]+$" },
+    "sourceArtworkSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "derivedAssets": {
+      "type": "object", "additionalProperties": false, "required": ["heightMapRef", "normalMapRef", "pinMaskRef"],
+      "properties": {
+        "heightMapRef": { "type": "string", "pattern": "^[A-Za-z0-9._/-]+$" },
+        "normalMapRef": { "type": "string", "pattern": "^[A-Za-z0-9._/-]+$" },
+        "pinMaskRef": { "type": "string", "pattern": "^[A-Za-z0-9._/-]+$" }
+      }
+    },
+    "audioSidecarRef": { "type": "string", "pattern": "^[A-Za-z0-9._/-]+$" },
+    "audioSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "audioMime": { "type": "string" },
+    "artworkMime": { "type": "string" },
+    "cameraSnapshotRef": { "type": ["string", "null"] },
+    "layers": {
+      "type": "array", "minItems": 8,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["layerId", "kind", "name", "enabled", "blendMode", "bandSource", "intensity", "pinMaskId", "flowSpeed", "seed", "exportVisible", "params"],
+        "properties": {
+          "layerId": { "type": "string" },
+          "kind": { "enum": ["impasto", "ripples", "splat", "particles", "feedback", "cameraWarp", "lyrics", "colorEmission"] },
+          "name": { "type": "string" },
+          "enabled": { "type": "boolean" },
+          "blendMode": { "enum": ["NORMAL", "ADD", "SCREEN", "MASKED"] },
+          "bandSource": { "enum": ["bass", "mids", "highs", "rms", "transient", "beatPhase"] },
+          "intensity": { "type": "number", "minimum": 0, "maximum": 1 },
+          "pinMaskId": { "enum": ["none", "edges", "focal", "edgeFocal", "border"] },
+          "flowSpeed": { "type": "number" },
+          "seed": { "type": "integer" },
+          "exportVisible": { "type": "boolean" },
+          "params": {
+            "type": "object",
+            "additionalProperties": { "type": ["number", "string", "boolean"] }
+          }
+        }
+      }
+    },
+    "lyricsTrack": {
+      "type": "object", "additionalProperties": false,
+      "required": ["enabled", "offsetMs", "styleId", "exportVisible", "events"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "offsetMs": { "type": "number" },
+        "styleId": { "type": "string" },
+        "exportVisible": { "type": "boolean" },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["id", "startMs", "endMs", "text", "words"],
+            "properties": {
+              "id": { "type": "string" },
+              "startMs": { "type": "number", "minimum": 0 },
+              "endMs": { "type": "number", "minimum": 0 },
+              "text": { "type": "string" },
+              "words": {
+                "type": "array",
+                "items": {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["index", "text", "startMs", "endMs", "confidence"],
+                  "properties": {
+                    "index": { "type": "integer", "minimum": 0 },
+                    "text": { "type": "string" },
+                    "startMs": { "type": "number", "minimum": 0 },
+                    "endMs": { "type": "number", "minimum": 0 },
+                    "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "presets": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["id", "name", "builtIn", "layers"],
+        "properties": {
+          "id": { "type": "string" }, "name": { "type": "string" }, "builtIn": { "type": "boolean" },
+          "layers": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    "activePresetId": { "type": "string" },
+    "exportSettings": {
+      "type": "object", "additionalProperties": false,
+      "required": ["width", "height", "videoBitrate", "audioBitrate", "keyFrameIntervalSec"],
+      "properties": {
+        "width": { "type": "integer", "minimum": 16 }, "height": { "type": "integer", "minimum": 16 },
+        "videoBitrate": { "type": "integer", "minimum": 100000 }, "audioBitrate": { "type": "integer", "minimum": 32000 },
+        "keyFrameIntervalSec": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "createdAt": { "type": "string", "format": "date-time" },
+    "updatedAt": { "type": "string", "format": "date-time" }
+  }
+}
