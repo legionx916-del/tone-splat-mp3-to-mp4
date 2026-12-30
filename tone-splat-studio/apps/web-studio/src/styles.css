@@ -642,6 +642,7 @@ input[type='range']:disabled { opacity: 0.5; }
   .left-panel, .right-panel, .stage-column { display: none; height: 100%; min-height: 0; }
   .workspace[data-mobile='stage'] .stage-column { display: flex; }
   .workspace[data-mobile='source'] .left-panel,
+  .workspace[data-mobile='timeline'] .left-panel,
   .workspace[data-mobile='lyrics'] .left-panel,
   .workspace[data-mobile='looks'] .left-panel { display: flex; }
   .workspace[data-mobile='layers'] .right-panel,
@@ -710,6 +711,3 @@ input[type='range']:disabled { opacity: 0.5; }
 .effect-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid rgba(255,255,255,0.06); }
 .effect-row input[type='range'] { flex: 1; min-width: 60px; }
 .countdown-readout { font-size: 44px; font-weight: 900; text-align: center; margin: 6px 0; color: #ffd2b0; }
-@media (max-width: 860px) {
-  .workspace[data-mobile='timeline'] .left-panel { display: flex; }
-}
