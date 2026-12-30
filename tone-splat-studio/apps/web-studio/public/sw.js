@@ -37,7 +37,7 @@ self.addEventListener('fetch', (event) => {
     caches.match(req).then((cached) => {
       if (cached) return cached;
       return fetch(req).then((res) => {
-        if (res.ok && (url.pathname.startsWith('/assets/') || SHELL_URLS.includes(url.pathname))) {
+        if (res.ok && (url.pathname.startsWith('/assets/') || url.pathname.startsWith('/ort/') || SHELL_URLS.includes(url.pathname))) {
           const copy = res.clone();
           caches.open(SHELL).then((cache) => cache.put(req, copy));
         }

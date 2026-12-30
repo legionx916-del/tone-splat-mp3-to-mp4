@@ -28,6 +28,16 @@ ctx.onmessage = async (event: MessageEvent<TranscribeRequest>) => {
     const { pipeline, env } = await import('@huggingface/transformers');
     env.allowLocalModels = false;
     env.useBrowserCache = true;
+    // Use the self-hosted plain SIMD pair emitted at /ort/ (14.8 MB). The default
+    // asyncify WASM is 28.7 MB and does not fit the 25 MiB static-host file limit.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const onnx = (env.backends as any).onnx;
+    if (onnx?.wasm) {
+      onnx.wasm.wasmPaths = {
+        wasm: new URL('/ort/ort-wasm-simd-threaded.wasm', ctx.location.origin).href,
+        mjs: new URL('/ort/ort-wasm-simd-threaded.mjs', ctx.location.origin).href,
+      };
+    }
 
     if (!cachedPipeline || cachedModel !== req.modelId) {
       cachedPipeline = null;

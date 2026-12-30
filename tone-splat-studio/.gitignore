@@ -9,3 +9,5 @@ apps/android-studio/local.properties
 apps/android-studio/app/libs/*.aar
 *.tsbuildinfo
 .env
+
+.site-id

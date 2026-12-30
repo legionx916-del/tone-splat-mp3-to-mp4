@@ -38,6 +38,17 @@ In the studio:
 
 `.tsplat` files are ZIP bundles containing `studio-project.v1.json` plus every referenced asset; they open in Web Studio and Android Studio. Local projects and assets live in IndexedDB (`tonesplat-studio`).
 
+## Deploy (Freebuff Sites)
+
+The web studio is live at <https://tone-splat-mp3-to-mp4-j98nwe.freebuff.site>. `deploy.json` and `deploy/worker.mjs` serve the built SPA from `env.ASSETS`, with an `index.html` fallback for non-asset paths. To redeploy from `tone-splat-studio`:
+
+```bash
+npm run build -w apps/web-studio
+# deploy with the manifest tone-splat-studio/deploy.json from the Sites panel or Sites tool
+```
+
+A static site file must be at most 25 MiB. The default onnxruntime-web asyncify WASM is 28.7 MB, so the Vite config emits the plain SIMD pair (14.8 MB WASM + 24.7 KB loader) at `/ort/` from `node_modules` at build time, and the lyric worker sets `wasmPaths` to those files. The build removes the unused asyncify asset. Nothing in `public/` carries either binary. The debug APK (about 40 MB) is not hosted on the static site because it exceeds the 25 MiB file limit.
+
 ## Shared non-negotiable contracts
 
 `packages/engine-core/schemas/studio-project.v1.schema.json` is the project schema. `packages/engine-core/src/types.ts` and Android `engine/Contracts.kt` mirror it.
@@ -72,7 +83,7 @@ On web, the export runs in the foreground tab and yields to the UI between frame
 
 ## Lyric pipeline
 
-- **Web**: `src/workers/lyrics.worker.ts` runs Transformers.js Whisper with `return_timestamps: 'word'` in a worker; `eventsFromTokens` groups word tokens into lines, and enhanced LRC/JSON are also supported. Audio stays on-device; only the model files are fetched from Hugging Face on first use.
+- **Web**: `src/workers/lyrics.worker.ts` runs Transformers.js Whisper with `return_timestamps: 'word'` in a worker; `eventsFromTokens` groups word tokens into lines, and enhanced LRC/JSON are also supported. onnxruntime-web loads the self-hosted plain SIMD WASM pair from `/ort/` (14.8 MB, emitted at build), and the service worker caches it after first use. Audio stays on-device; only the model files are fetched from Hugging Face on first use.
 - **Android**: `lyrics/SherpaLyricsEngine.kt` imports a sherpa-onnx ASR model folder (Whisper or transducer) and an optional forced-aligner folder through SAF, copies them to app-private storage, and runs `OfflineRecognizer` / `ForcedAligner` fully offline using the vendored v2.0.4 arm64-v8a JNI libraries. No models are bundled. See `apps/android-studio/README.md` and `app/src/main/assets/models/README.txt`.
 - Shared word timestamps become `LyricEvent { id, startMs, endMs, text, words[] }`. `activeWordIndex` is written into every `AudioFeatureFrame`.
 
@@ -107,7 +118,7 @@ Browser verification performed manually with Playwright against the real dev ser
 - Enhanced LRC import produced word-level events, and the karaoke overlay rendered and burned into exported frames. A `.tsplat` bundle saved from the UI contained `studio-project.v1.json` plus artwork, audio, and three derived maps; the artwork and audio hashes matched the project, and re-opening the bundle in the UI reported that assets were hash-checked and restored the project (480 frames, 3 lyric lines, active preset Ion Splay).
 - A full **1920×1080, 60 fps, 480-frame** export passed the in-app audit: 480 submitted frames, 480 muxed frames, 0 mismatches, first PTS 0 µs, last PTS 7,983,333 µs, video `avc`, audio `aac`, 13,093,732 bytes. Independent `ffprobe` on the downloaded file reported H.264 High 1920×1080 at 60/1, 480 packets with PTS exactly `i/60` s (last 7.983333 s), and AAC-LC 48 kHz mono 8.0 s; `ffmpeg -f null` decoded the whole file without errors. Extracted frames showed upright artwork with the burned-in lyric overlay and word highlight.
 - A second export through the UI buttons on the 2.5 s / 30 fps project passed the audit (75 frames, 0 mismatches, last PTS 2,466,666 µs) and downloaded `testshort-30fps.mp4`; `ffprobe` confirmed 75 H.264 packets, 2.500 s video, AAC-LC 48 kHz audio, and clean full decode. A 640×360 / 30 fps / 90-frame smoke export was also checked with `ffprobe` (H.264 + AAC-LC, 90 packets, exact 30 fps PTS, clean decode).
-- Local transcription with `Xenova/whisper-tiny.en` ran in the browser on an 11 s speech sample (`jfk.wav`, 0:00–0:11). It downloaded the model once and produced 22 word-timed tokens grouped into 4 lyric lines in about 11 s, matching the spoken sentence; the result was shown in the lyric list and saved into the project.
+- Local transcription with `Xenova/whisper-tiny.en` ran in the browser on an 11 s speech sample (`jfk.wav`, 0:00–0:11). It downloaded the model once and produced 22 word-timed tokens grouped into 4 lyric lines in about 11 s, matching the spoken sentence; the result was shown in the lyric list and saved into the project. After moving onnxruntime-web to the self-hosted plain SIMD pair, the same transcription was re-run: the browser fetched `/ort/ort-wasm-simd-threaded.mjs` and `/ort/ort-wasm-simd-threaded.wasm` with HTTP 200, returned 22 words in 4 lines, and logged no console errors.
 - The lyric overlay was inspected visually before and after adding a readability scrim and dark keyline.
 
 Not verified here:
@@ -140,6 +151,7 @@ npm test -w @tonesplat/web-studio
 - Android export encodes mono AAC (the shared PCM analysis is mono) and holds encoded AAC samples in memory until muxing.
 - The Android exporter requires exact muxed PTS equality. Some vendor muxers round timestamps to a coarse track timescale; if that happens the audit fails loudly by design rather than shipping an unverified file.
 - Built-in web speech models are `Xenova/whisper-tiny.en` (English) and `Xenova/whisper-base` (multilingual); they are fetched from Hugging Face on first use. Android model support depends on the sherpa-onnx model folder you import.
+- Freebuff Sites serves files up to 25 MiB each, so the 40 MB Android debug APK cannot be attached to the web site; build it locally or use a release asset.
 
 ## Licenses
 
