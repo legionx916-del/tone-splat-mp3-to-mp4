@@ -11,7 +11,34 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.viewModelScope
 import com.tonesplat.studio.camera.CameraController
 import com.tonesplat.studio.engine.AudioAnalysis
+import com.tonesplat.studio.engine.BeatMarker
 import com.tonesplat.studio.engine.BlendMode
+import com.tonesplat.studio.engine.EFFECT_LIBRARY
+import com.tonesplat.studio.engine.OverlayKind
+import com.tonesplat.studio.engine.SongSection
+import com.tonesplat.studio.engine.activeClipsAt
+import com.tonesplat.studio.engine.arrangeClipsToSections
+import com.tonesplat.studio.engine.bringClipToFront
+import com.tonesplat.studio.engine.detectSections
+import com.tonesplat.studio.engine.moveClip
+import com.tonesplat.studio.engine.sendClipToBack
+import com.tonesplat.studio.engine.splitClip
+import com.tonesplat.studio.engine.trimClipStart
+import com.tonesplat.studio.engine.TIMELINE_EXPORT_PRESETS
+import com.tonesplat.studio.engine.TimelineClip
+import com.tonesplat.studio.engine.TimelineEffect
+import com.tonesplat.studio.engine.TimelineEffectKind
+import com.tonesplat.studio.engine.TimelineLengthMode
+import com.tonesplat.studio.engine.TimelineOverlay
+import com.tonesplat.studio.engine.TimelineState
+import com.tonesplat.studio.engine.TransitionKind
+import com.tonesplat.studio.engine.arrangeClipsToBeats
+import com.tonesplat.studio.engine.createTimelineEffect
+import com.tonesplat.studio.engine.detectBeats
+import com.tonesplat.studio.engine.ensureTimeline
+import com.tonesplat.studio.engine.placeClipAt
+import com.tonesplat.studio.engine.sectionEnergyAt
+import com.tonesplat.studio.engine.timelineId
 import com.tonesplat.studio.engine.DerivedAssetRefs
 import com.tonesplat.studio.engine.DerivedBitmaps
 import com.tonesplat.studio.engine.Dsp
@@ -42,6 +69,7 @@ import com.tonesplat.studio.gl.LyricOverlay
 import com.tonesplat.studio.gl.PreviewArtwork
 import com.tonesplat.studio.gl.PreviewHolder
 import com.tonesplat.studio.gl.PreviewState
+import com.tonesplat.studio.gl.TimelineOverlayRenderer
 import com.tonesplat.studio.lyrics.LocalModelStatus
 import com.tonesplat.studio.lyrics.ModelKind
 import com.tonesplat.studio.lyrics.SherpaLyricsEngine
@@ -50,7 +78,9 @@ import com.tonesplat.studio.media.ExportException
 import com.tonesplat.studio.media.ExportProgress
 import com.tonesplat.studio.media.ExportResult
 import com.tonesplat.studio.media.PcmPlayer
+import com.tonesplat.studio.media.VideoClipSource
 import com.tonesplat.studio.media.VideoExporter
+import com.tonesplat.studio.media.probeVideo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -84,6 +114,7 @@ data class StudioUiState(
     val hasAudio: Boolean = false,
     val hasArtwork: Boolean = false,
     val bpm: Double? = null,
+    val sections: List<SongSection> = emptyList(),
     val waveform: FloatArray = FloatArray(0),
     val currentFrame: Int = 0,
     val isPlaying: Boolean = false,
@@ -106,6 +137,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     private val cameraController = CameraController(app)
     private val player = PcmPlayer()
     private val previewOverlay = LyricOverlay()
+    private val previewTimelineOverlay = TimelineOverlayRenderer()
 
     private val _ui = MutableStateFlow(
         StudioUiState(modelAsr = lyricsEngine.status(ModelKind.ASR), modelAligner = lyricsEngine.status(ModelKind.ALIGNER))
@@ -134,6 +166,10 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     private var resetEpoch = 0L
     private var lastPreviewOverlaySource: Bitmap? = null
     private var lastPreviewOverlayCopy: Bitmap? = null
+    private var lastTimelineOverlaySource: Bitmap? = null
+    private var lastTimelineOverlayCopy: Bitmap? = null
+    private val clipBitmaps = LinkedHashMap<String, Bitmap>()
+    private val videoSources = LinkedHashMap<String, VideoClipSource>()
     private var lyricsJob: Job? = null
     private var exportJob: Job? = null
 
@@ -304,6 +340,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             val synced = base.copy(
                 frameCount = analysis.frameCount, durationSec = analysis.frameCount.toDouble() / base.fps,
                 frameIndex = clamped, ptsUs = ptsUs(clamped, base.fps),
+                timeline = ensureTimeline(base.timeline, analysis.frameCount.toDouble() / base.fps),
             )
             val bars = 240
             val waveform = FloatArray(bars) { b ->
@@ -313,8 +350,9 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 for (i in from until minOf(to, analysis.frameCount)) peak = maxOf(peak, analysis.frames[i].rms)
                 peak.toFloat()
             }
+            val sections = withContext(Dispatchers.Default) { detectSections(analysis.frames, base.fps, synced.durationSec) }
             _ui.update {
-                it.copy(project = synced, currentFrame = clamped, busyMessage = null, error = null, bpm = analysis.bpm, waveform = waveform,
+                it.copy(project = synced, currentFrame = clamped, busyMessage = null, error = null, bpm = analysis.bpm, sections = sections, waveform = waveform,
                     notice = "Analyzed ${analysis.frameCount} frames at ${base.fps} fps · ${"%.1f".format(analysis.bpm)} BPM.")
             }
             resetEpoch++
@@ -407,10 +445,10 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         val frames = audioAnalysis?.frames ?: return
         val frame = frames.getOrNull(frameIndex.coerceIn(0, frames.lastIndex)) ?: return
         val lyricsLayer = project.layers.firstOrNull { it.kind == EffectKind.lyrics }
+        val (w, h) = previewOverlaySize(project)
         var overlay: Bitmap? = null
         if (lyricsLayer != null && lyricsLayer.enabled && project.lyricsTrack.enabled) {
             val resolved = resolveLayerModulation(lyricsLayer, frame, exported = false)
-            val (w, h) = previewOverlaySize(project)
             val source = previewOverlay.render(
                 project.lyricsTrack, timeMs = frame.timeSec * 1000.0, drive = resolved.drive,
                 highlight = lyricsLayer.number("highlight", 0.82), width = w, height = h,
@@ -428,8 +466,25 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 overlay = null
             }
         }
+        val timeline = ensureTimeline(project.timeline, project.durationSec)
+        val timelineSource = previewTimelineOverlay.render(timeline.overlays, frame.timeSec, w, h)
+        var timelineOverlay: Bitmap? = null
+        if (timelineSource != null) {
+            if (timelineSource !== lastTimelineOverlaySource || lastTimelineOverlayCopy == null) {
+                lastTimelineOverlaySource = timelineSource
+                lastTimelineOverlayCopy = timelineSource.copy(Bitmap.Config.ARGB_8888, false)
+            }
+            timelineOverlay = lastTimelineOverlayCopy
+        } else {
+            lastTimelineOverlaySource = null
+            lastTimelineOverlayCopy = null
+        }
         if (reset) resetEpoch++
-        previewHolder.state = PreviewState(project, frame, cameraOverride, overlay, resetEpoch)
+        previewHolder.state = PreviewState(
+            project = project, frame = frame, camera = cameraOverride, lyrics = overlay, resetEpoch = resetEpoch,
+            overlay = timelineOverlay, clipBitmaps = clipBitmapsAt(project, frame.timeSec, 640),
+            bpm = audioAnalysis?.bpm ?: 120.0, energy = sectionEnergyAt(frames, project.fps, frame.timeSec),
+        )
     }
 
     // ---------- Layers, presets, export settings ----------
@@ -691,6 +746,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 add(current.sourceArtworkRef); add(current.audioSidecarRef)
                 add(current.derivedAssets.heightMapRef); add(current.derivedAssets.normalMapRef); add(current.derivedAssets.pinMaskRef)
                 current.cameraSnapshotRef?.let { add(it) }
+                current.timeline?.clips?.forEach { clip -> assetBytes[clip.assetRef]?.let { referenced[clip.assetRef] = it } }
                 val app = getApplication<Application>()
                 withContext(Dispatchers.IO) {
                     app.contentResolver.openOutputStream(uri, "wt")?.use { out -> ProjectBundle.write(current.copy(updatedAt = nowIso()), referenced, out) }
@@ -732,23 +788,245 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                     Triple(DerivedBitmaps(height.width, height.height, height, normal, pin), source, camera)
                 }
                 assetBytes.clear(); assetBytes.putAll(loaded.assets)
+                clipBitmaps.clear()
+                videoSources.values.forEach { it.release() }
+                videoSources.clear()
+                val openedTimeline = ensureTimeline(p.timeline, p.durationSec)
+                for (clip in openedTimeline.clips) {
+                    val clipBytes = loaded.assets[clip.assetRef] ?: continue
+                    if (clip.isVideo) {
+                        val ext = clip.assetRef.substringAfterLast('.', "mp4").filter { it.isLetterOrDigit() }.take(5).ifEmpty { "mp4" }
+                        val file = File(app.cacheDir, "tonesplat_clip_${clip.assetRef.hashCode().toUInt().toString(16)}.$ext").apply {
+                            if (!exists() || length() != clipBytes.size.toLong()) writeBytes(clipBytes)
+                        }
+                        val dur = withContext(Dispatchers.Default) { probeVideo(file) }
+                        if (dur != null) videoSources[clip.assetRef] = VideoClipSource(clip.assetRef, file, dur)
+                    } else {
+                        BitmapFactory.decodeByteArray(clipBytes, 0, clipBytes.size)?.let { clipBitmaps[clip.assetRef] = it }
+                    }
+                }
+                val openedProject = p.copy(timeline = openedTimeline)
                 pcm = decoded.pcmMono
                 audioDurationSec = decoded.durationSec
                 audioInputFile = audioFile
-                audioRef = p.audioSidecarRef; audioSha = p.audioSha256; audioMime = p.audioMime
-                artworkRef = p.sourceArtworkRef; artworkSha = p.sourceArtworkSha256; artworkMime = p.artworkMime; derivedRefs = p.derivedAssets
+                audioRef = openedProject.audioSidecarRef; audioSha = openedProject.audioSha256; audioMime = openedProject.audioMime
+                artworkRef = openedProject.sourceArtworkRef; artworkSha = openedProject.sourceArtworkSha256; artworkMime = openedProject.artworkMime; derivedRefs = openedProject.derivedAssets
                 artworkSource = install.second
                 derivedBitmaps = install.first
                 cameraSnapshotBitmap?.recycle(); cameraSnapshotBitmap = install.third
                 _ui.update {
-                    it.copy(project = p, hasAudio = true, hasArtwork = true, audioName = p.audioSidecarRef.substringAfterLast('/'), artworkName = p.sourceArtworkRef.substringAfterLast('/'),
-                        currentFrame = p.frameIndex, busyMessage = "Re-analyzing opened project...", error = null)
+                    it.copy(project = openedProject, hasAudio = true, hasArtwork = true, audioName = openedProject.audioSidecarRef.substringAfterLast('/'), artworkName = openedProject.sourceArtworkRef.substringAfterLast('/'),
+                        currentFrame = openedProject.frameIndex, busyMessage = "Re-analyzing opened project...", error = null)
                 }
                 publishArtwork()
-                analyze(p)
-                _ui.update { it.copy(notice = "Opened ${p.title} (${p.layers.size} layers, ${p.frameCount} frames at ${p.fps} fps).") }
+                analyze(openedProject)
+                _ui.update { it.copy(notice = "Opened ${openedProject.title} (${openedProject.layers.size} layers, ${openedProject.frameCount} frames at ${openedProject.fps} fps, ${openedTimeline.effects.size} timeline effects).") }
             } catch (e: Exception) {
                 _ui.update { it.copy(busyMessage = null, error = "Project open failed: ${e.message ?: e.javaClass.simpleName}") }
+            }
+        }
+    }
+
+    // ---------- Timeline ----------
+
+    fun updateTimeline(noticeMessage: String? = null, transform: (TimelineState, StudioProject) -> TimelineState) {
+        val p = _ui.value.project ?: return
+        if (_ui.value.export.running) return
+        val current = ensureTimeline(p.timeline, p.durationSec)
+        val updated = p.copy(timeline = transform(current, p), updatedAt = nowIso())
+        _ui.update { it.copy(project = updated, notice = noticeMessage ?: it.notice) }
+        pushPreview(updated, _ui.value.currentFrame, reset = false, cameraOverride = liveCameraForPreview(updated))
+    }
+
+    fun detectTimelineBeats() {
+        val p = _ui.value.project ?: return
+        val frames = audioAnalysis?.frames ?: return
+        val beats = detectBeats(frames, p.fps)
+        updateTimeline("Found ${beats.size} beats on the song.") { t, _ -> t.copy(beats = beats) }
+    }
+
+    fun addTimelineBeatHere() {
+        updateTimeline { t, pr ->
+            val here = _ui.value.currentFrame.toDouble() / pr.fps
+            t.copy(beats = (t.beats + BeatMarker(timelineId("beat"), here, "manual", 1.0)).sortedBy { it.timeSec })
+        }
+    }
+
+    fun addTimelineEffect(kind: TimelineEffectKind) {
+        updateTimeline { t, pr -> t.copy(effects = t.effects + createTimelineEffect(kind, 0.0, pr.durationSec)) }
+    }
+
+    fun toggleTimelineEffect(id: String, enabled: Boolean) {
+        updateTimeline { t, _ -> t.copy(effects = t.effects.map { if (it.id == id) it.copy(enabled = enabled) else it }) }
+    }
+
+    fun updateTimelineEffect(id: String, transform: (TimelineEffect) -> TimelineEffect) {
+        updateTimeline { t, _ -> t.copy(effects = t.effects.map { if (it.id == id) transform(it) else it }) }
+    }
+
+    fun removeTimelineEffect(id: String) {
+        updateTimeline { t, _ -> t.copy(effects = t.effects.filter { it.id != id }) }
+    }
+
+    fun spanTimelineEffect(id: String, fromHere: Boolean) {
+        updateTimeline { t, pr ->
+            val start = if (fromHere) minOf(_ui.value.currentFrame.toDouble() / pr.fps, maxOf(0.0, pr.durationSec - 0.2)) else 0.0
+            t.copy(effects = t.effects.map { if (it.id == id) it.copy(startSec = start, endSec = pr.durationSec) else it })
+        }
+    }
+
+    fun addTimelineOverlay(kind: OverlayKind, text: String = "") {
+        val trimmed = text.trim().take(60)
+        if (kind == OverlayKind.text && trimmed.isEmpty()) return
+        updateTimeline { t, pr ->
+            val start = minOf(_ui.value.currentFrame.toDouble() / pr.fps, maxOf(0.0, pr.durationSec - 0.5))
+            val overlay = TimelineOverlay(
+                id = timelineId("overlay"), kind = kind, text = if (kind == OverlayKind.text) trimmed else "",
+                startSec = start, endSec = minOf(pr.durationSec, start + 4.0),
+                x = 0.5, y = if (kind == OverlayKind.text) 0.16 else 0.3,
+                size = if (kind == OverlayKind.text) 0.07 else 0.16, color = "#ffffff",
+            )
+            t.copy(overlays = t.overlays + overlay)
+        }
+    }
+
+    fun removeTimelineOverlay(id: String) {
+        updateTimeline { t, _ -> t.copy(overlays = t.overlays.filter { it.id != id }) }
+    }
+
+    fun removeTimelineClip(id: String) {
+        updateTimeline { t, _ -> t.copy(clips = t.clips.filter { it.id != id }) }
+    }
+
+    fun updateClip(id: String, noticeMessage: String? = null, transform: (TimelineClip) -> TimelineClip) {
+        updateTimeline(noticeMessage) { t, _ -> t.copy(clips = t.clips.map { if (it.id == id) transform(it) else it }) }
+    }
+
+    fun bringClipToFront(id: String) {
+        updateTimeline { t, _ -> t.copy(clips = bringClipToFront(t.clips, id)) }
+    }
+
+    fun sendClipToBack(id: String) {
+        updateTimeline { t, _ -> t.copy(clips = sendClipToBack(t.clips, id)) }
+    }
+
+    fun moveClipToStart(id: String) {
+        updateTimeline { t, pr -> t.copy(clips = t.clips.map { if (it.id == id) moveClip(it, 0.0, pr.durationSec) else it }) }
+    }
+
+    fun moveClipToEnd(id: String) {
+        updateTimeline { t, pr -> t.copy(clips = t.clips.map { if (it.id == id) moveClip(it, pr.durationSec - (it.endSec - it.startSec), pr.durationSec) else it }) }
+    }
+
+    fun splitClipAtPlayhead(id: String) {
+        updateTimeline { t, pr ->
+            val here = _ui.value.currentFrame.toDouble() / pr.fps
+            t.copy(clips = t.clips.flatMap { if (it.id == id) splitClip(it, here) else listOf(it) })
+        }
+    }
+
+    fun arrangeTimelineToSections() {
+        val sections = _ui.value.sections
+        if (sections.isEmpty()) { _ui.update { it.copy(notice = "No song sections yet. Import audio first.") }; return }
+        updateTimeline { t, pr -> t.copy(clips = arrangeClipsToSections(t.clips, sections, pr.durationSec)) }
+    }
+
+    private fun clipBitmapsAt(project: StudioProject, timeSec: Double, maxDim: Int): Map<String, Bitmap> {
+        val timeline = ensureTimeline(project.timeline, project.durationSec)
+        val pair = activeClipsAt(timeline.clips, timeSec)
+        if (pair.current == null && pair.next == null) return emptyMap()
+        val out = HashMap<String, Bitmap>()
+        for (clip in listOfNotNull(pair.current, pair.next)) {
+            val bmp = clipBitmaps[clip.assetRef] ?: if (clip.isVideo) {
+                videoSources[clip.assetRef]?.frameAt((clip.sourceStartSec ?: 0.0) + (timeSec - clip.startSec), maxDim)
+            } else null
+            if (bmp != null) out[clip.assetRef] = bmp
+        }
+        return out
+    }
+
+    fun addClipVideo(uri: Uri) {
+        if (_ui.value.export.running) return
+        viewModelScope.launch {
+            try {
+                val app = getApplication<Application>()
+                val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: error("Cannot open the selected video.")
+                if (bytes.isEmpty()) error("The selected video is empty.")
+                val name = displayName(uri) ?: "Video"
+                val mime = app.contentResolver.getType(uri) ?: "video/mp4"
+                val sha = sha256Hex(bytes)
+                val ext = when {
+                    mime.contains("webm") -> "webm"
+                    mime.contains("3gpp") -> "3gp"
+                    mime.contains("quicktime") -> "mov"
+                    else -> "mp4"
+                }
+                val ref = "clips/$sha.$ext"
+                val file = File(app.cacheDir, "tonesplat_clip_${sha.take(16)}.$ext").apply {
+                    if (!exists() || length() != bytes.size.toLong()) writeBytes(bytes)
+                }
+                val duration = withContext(Dispatchers.Default) { probeVideo(file) } ?: error("The video could not be decoded on this phone.")
+                assetBytes[ref] = bytes
+                videoSources[ref]?.release()
+                videoSources[ref] = VideoClipSource(ref, file, duration)
+                updateTimeline("Added video clip \"${name.take(24)}\" (${"%.1f".format(duration)} s).") { t, pr ->
+                    val playheadSec = _ui.value.currentFrame.toDouble() / pr.fps
+                    val clip = TimelineClip(
+                        id = timelineId("clip"), assetRef = ref, name = name, startSec = 0.0, endSec = 0.0,
+                        layer = t.clips.size, transition = TransitionKind.fade, transitionSec = 0.6,
+                        opacity = 1.0, scale = 1.0, mediaType = "video", sourceStartSec = 0.0,
+                    )
+                    val placed = placeClipAt(clip, playheadSec, t.beats, t.snapToBeats, pr.durationSec)
+                    val capped = placed.copy(endSec = minOf(placed.endSec, placed.startSec + duration))
+                    t.copy(clips = t.clips + capped)
+                }
+            } catch (e: Exception) {
+                _ui.update { it.copy(error = "Video clip import failed: ${e.message ?: e.javaClass.simpleName}") }
+            }
+        }
+    }
+
+    fun arrangeTimelineToBeats() {
+        updateTimeline { t, pr -> t.copy(clips = arrangeClipsToBeats(t.clips, t.beats, t.cutMode, pr.durationSec)) }
+    }
+
+    fun setTimelineExportPreset(presetId: String) {
+        val preset = TIMELINE_EXPORT_PRESETS.firstOrNull { it.id == presetId } ?: return
+        val p = _ui.value.project ?: return
+        updateTimeline { t, _ -> t.copy(exportPresetId = preset.id) }
+        setExportSettings(preset.width, preset.height, p.fps, p.exportSettings.videoBitrate)
+    }
+
+    fun setTimelineLengthMode(mode: TimelineLengthMode) {
+        updateTimeline { t, _ -> t.copy(lengthMode = mode) }
+    }
+
+    fun addClipImage(uri: Uri) {
+        if (_ui.value.export.running) return
+        viewModelScope.launch {
+            try {
+                val app = getApplication<Application>()
+                val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: error("Cannot open the selected image.")
+                if (bytes.isEmpty()) error("The selected image is empty.")
+                val name = displayName(uri) ?: "Photo"
+                val mime = app.contentResolver.getType(uri) ?: "image/png"
+                val sha = sha256Hex(bytes)
+                val ext = extensionFor(mime, name, "jpg")
+                val ref = "clips/$sha.$ext"
+                val bmp = withContext(Dispatchers.Default) { decodeArtwork(bytes, MAX_ARTWORK_DIM) }
+                assetBytes[ref] = bytes
+                clipBitmaps[ref] = bmp
+                updateTimeline("Added photo clip \"${name.take(24)}\" at the playhead.") { t, pr ->
+                    val playheadSec = _ui.value.currentFrame.toDouble() / pr.fps
+                    val clip = TimelineClip(
+                        id = timelineId("clip"), assetRef = ref, name = name, startSec = 0.0, endSec = 0.0,
+                        layer = t.clips.size, transition = TransitionKind.fade, transitionSec = 0.6,
+                        opacity = 1.0, scale = 1.0, mediaType = "image",
+                    )
+                    t.copy(clips = t.clips + placeClipAt(clip, playheadSec, t.beats, t.snapToBeats, pr.durationSec))
+                }
+            } catch (e: Exception) {
+                _ui.update { it.copy(error = "Photo clip import failed: ${e.message ?: e.javaClass.simpleName}") }
             }
         }
     }
@@ -781,6 +1059,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                     pinMask = maps.pinMask,
                     cameraSnapshot = cameraSnapshotBitmap,
                     outputFile = output,
+                    clipBitmaps = clipBitmaps.toMap(),
+                    videoSources = videoSources.toMap(),
                 ) { progress ->
                     _ui.update { it.copy(export = it.export.copy(running = true, progress = progress)) }
                 }
@@ -891,6 +1171,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         try { player.stop() } catch (_: Exception) {}
         try { cameraController.shutdown() } catch (_: Exception) {}
         try { previewOverlay.release() } catch (_: Exception) {}
+        try { previewTimelineOverlay.release() } catch (_: Exception) {}
+        try { videoSources.values.forEach { it.release() } } catch (_: Exception) {}
         super.onCleared()
     }
 

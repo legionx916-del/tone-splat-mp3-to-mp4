@@ -9,9 +9,14 @@ import com.tonesplat.studio.engine.EffectKind
 import com.tonesplat.studio.engine.LayerDefinition
 import com.tonesplat.studio.engine.ResolvedModulation
 import com.tonesplat.studio.engine.StudioProject
+import com.tonesplat.studio.engine.activeClipsAt
 import com.tonesplat.studio.engine.clamp01
+import com.tonesplat.studio.engine.ensureTimeline
 import com.tonesplat.studio.engine.number
 import com.tonesplat.studio.engine.resolveLayerModulation
+import com.tonesplat.studio.engine.resolveTimelineEffects
+import com.tonesplat.studio.engine.toUniforms
+import com.tonesplat.studio.engine.transitionCode
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -33,7 +38,7 @@ class StudioRenderer(
 ) {
     private val program: Int
     private val vbo: Int
-    private val textures = IntArray(10) // source, height, normal, pin, camera, lyrics, prev0, prev1, empty, unused
+    private val textures = IntArray(12) // source, height, normal, pin, camera, lyrics, prev0, prev1, empty, overlay, clipA, clipB
     private val fbos = IntArray(2)
     private val uniformLocations = HashMap<String, Int>()
     // Bitmap rows start at the top; GL texture rows start at the bottom. Flip on upload so the
@@ -45,6 +50,8 @@ class StudioRenderer(
     private var cameraHeight = 1
     private var lastCamera: Bitmap? = null
     private var lastLyrics: Bitmap? = null
+    private var lastClipA: Bitmap? = null
+    private var lastClipB: Bitmap? = null
     private var readIndex = 0
     private var frameCountDrawn = 0L
 
@@ -73,6 +80,9 @@ class StudioRenderer(
         upload1x1(textures[TEX_EMPTY], 0, 0, 0, 0)
         upload1x1(textures[TEX_CAMERA], 0, 0, 0, 0)
         upload1x1(textures[TEX_LYRICS], 0, 0, 0, 0)
+        upload1x1(textures[TEX_OVERLAY], 0, 0, 0, 0)
+        upload1x1(textures[TEX_CLIP_A], 0, 0, 0, 0)
+        upload1x1(textures[TEX_CLIP_B], 0, 0, 0, 0)
 
         GLES30.glGenTextures(2, textures, TEX_PREV0)
         GLES30.glGenFramebuffers(2, fbos, 0)
@@ -158,6 +168,10 @@ class StudioRenderer(
         lyricsBitmap: Bitmap?,
         exported: Boolean,
         blitToDefault: Boolean = true,
+        overlayBitmap: Bitmap? = null,
+        clipBitmaps: Map<String, Bitmap> = emptyMap(),
+        bpm: Double = 120.0,
+        energy: Double? = null,
     ) {
         val byKind: Map<EffectKind, LayerDefinition> = project.layers.associateBy { it.kind }
         val mods: Map<EffectKind, ResolvedModulation> = byKind.mapValues { (_, layer) -> resolveLayerModulation(layer, frame, exported) }
@@ -188,6 +202,16 @@ class StudioRenderer(
             uploadBitmap(textures[TEX_LYRICS], lyricsBitmap)
             lastLyrics = lyricsBitmap
         }
+        val hasOverlay = overlayBitmap != null
+        if (overlayBitmap != null) uploadBitmap(textures[TEX_OVERLAY], overlayBitmap)
+
+        // Shared timeline: active photo clips + transition pair, same math as the web studio.
+        val timeline = ensureTimeline(project.timeline, project.durationSec)
+        val pair = activeClipsAt(timeline.clips, frame.timeSec)
+        val srcA: Bitmap? = pair.current?.let { clipBitmaps[it.assetRef] }
+        val srcB: Bitmap? = pair.next?.let { clipBitmaps[it.assetRef] }
+        if (srcA != null && srcA !== lastClipA) { uploadBitmap(textures[TEX_CLIP_A], srcA); lastClipA = srcA }
+        if (srcB != null && srcB !== lastClipB) { uploadBitmap(textures[TEX_CLIP_B], srcB); lastClipB = srcB }
 
         val writeIndex = 1 - readIndex
         val prevTex = textures[TEX_PREV0 + readIndex]
@@ -202,12 +226,16 @@ class StudioRenderer(
             if (hasCamera) textures[TEX_CAMERA] else textures[TEX_EMPTY],
             if (hasLyrics) textures[TEX_LYRICS] else textures[TEX_EMPTY],
             prevTex,
+            if (hasOverlay) textures[TEX_OVERLAY] else textures[TEX_EMPTY],
+            if (srcA != null) textures[TEX_CLIP_A] else textures[TEX_EMPTY],
+            if (srcB != null) textures[TEX_CLIP_B] else textures[TEX_EMPTY],
         ).withIndex()) {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0 + unit)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex)
         }
         setSampler("uSource", 0); setSampler("uHeight", 1); setSampler("uNormal", 2); setSampler("uPinMask", 3)
         setSampler("uCamera", 4); setSampler("uLyrics", 5); setSampler("uPrev", 6)
+        setSampler("uOverlay", 7); setSampler("uClipA", 8); setSampler("uClipB", 9)
 
         setVec2("uResolution", width.toFloat(), height.toFloat())
         setFloat("uTime", frame.timeSec.toFloat())
@@ -252,6 +280,26 @@ class StudioRenderer(
         setVec4("uEmission", mod4(mod(EffectKind.colorEmission)))
         setVec4("uEmissionParams", em.number("hueShift", 0.05).toFloat(), em.number("saturation", 1.08).toFloat(), em.number("contrast", 1.06).toFloat(), em.number("glow", 0.42).toFloat())
         setVec4("uEmissionTint", em.number("tintR", 1.0).toFloat(), em.number("tintG", 0.46).toFloat(), em.number("tintB", 0.24).toFloat(), 0f)
+
+        // ---- Timeline clips, stacked beat effects, text overlays ----
+        setVec4("uClipMix", if (srcA != null) 1f else 0f, if (srcB != null) 1f else 0f, transitionCode(pair.transition).toFloat(), pair.progress.toFloat())
+        setVec4(
+            "uClipParams",
+            (pair.current?.opacity ?: 1.0).toFloat(), (pair.next?.opacity ?: 1.0).toFloat(),
+            (pair.current?.scale ?: 1.0).toFloat(), (pair.next?.scale ?: 1.0).toFloat(),
+        )
+        setVec2(
+            "uClipAspects",
+            if (srcA != null) srcA.width.toFloat() / srcA.height else 1f,
+            if (srcB != null) srcB.width.toFloat() / srcB.height else 1f,
+        )
+        setVec4("uBands", frame.bass.toFloat(), frame.mids.toFloat(), frame.highs.toFloat(), frame.transient.toFloat())
+        val energyValue = energy ?: minOf(1.0, frame.rms * 0.7 + frame.bass * 0.3)
+        val fx = resolveTimelineEffects(timeline, frame.timeSec, frame, bpm, energyValue)
+        val tu = fx.toUniforms()
+        setVec4("uFxA", tu.fxA); setVec4("uFxB", tu.fxB); setVec4("uFxC", tu.fxC); setVec4("uFxD", tu.fxD)
+        setVec4("uGrades", tu.grades); setVec4("uFxBeat", tu.fxBeat); setVec4("uFxBeatB", tu.fxBeatB)
+        setInt("uHasOverlay", if (hasOverlay) 1 else 0)
 
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
         GLES30.glEnableVertexAttribArray(0)
@@ -301,6 +349,9 @@ class StudioRenderer(
         const val TEX_PREV0 = 6
         const val TEX_PREV1 = 7
         const val TEX_EMPTY = 8
+        const val TEX_OVERLAY = 9
+        const val TEX_CLIP_A = 10
+        const val TEX_CLIP_B = 11
     }
 }
 

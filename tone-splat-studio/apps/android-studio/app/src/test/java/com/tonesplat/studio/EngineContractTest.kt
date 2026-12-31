@@ -1,7 +1,29 @@
 package com.tonesplat.studio
 
+import com.tonesplat.studio.engine.AudioFeatureFrame
 import com.tonesplat.studio.engine.BandSource
 import com.tonesplat.studio.engine.DerivedAssetRefs
+import com.tonesplat.studio.engine.OverlayKind
+import com.tonesplat.studio.engine.TimelineClip
+import com.tonesplat.studio.engine.TimelineCutMode
+import com.tonesplat.studio.engine.TimelineEffect
+import com.tonesplat.studio.engine.TimelineEffectKind
+import com.tonesplat.studio.engine.TimelineLengthMode
+import com.tonesplat.studio.engine.TimelineState
+import com.tonesplat.studio.engine.TransitionKind
+import com.tonesplat.studio.engine.arrangeClipsToBeats
+import com.tonesplat.studio.engine.arrangeClipsToSections
+import com.tonesplat.studio.engine.beatEnvelope
+import com.tonesplat.studio.engine.bringClipToFront
+import com.tonesplat.studio.engine.detectSections
+import com.tonesplat.studio.engine.sendClipToBack
+import com.tonesplat.studio.engine.trimClipStart
+import com.tonesplat.studio.engine.detectBeats
+import com.tonesplat.studio.engine.ensureTimeline
+import com.tonesplat.studio.engine.exportDurationSec
+import com.tonesplat.studio.engine.resolveTimelineEffects
+import com.tonesplat.studio.engine.toUniforms
+import com.tonesplat.studio.engine.validateTimeline
 import com.tonesplat.studio.engine.Dsp
 import com.tonesplat.studio.engine.EffectKind
 import com.tonesplat.studio.engine.Histogram
@@ -26,6 +48,7 @@ import com.tonesplat.studio.engine.toJson
 import com.tonesplat.studio.engine.totalFrames
 import com.tonesplat.studio.engine.validateProject
 import com.tonesplat.studio.engine.withPlayhead
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -87,7 +110,7 @@ class EngineContractTest {
         assertEquals(8, p.layers.size)
         assertEquals(8, p.layers.map { it.kind }.toSet().size)
         val json = p.toJson()
-        for (key in listOf("format", "fps", "sampleRate", "frameIndex", "ptsUs", "sourceArtworkRef", "sourceArtworkSha256", "derivedAssets", "audioSidecarRef", "layers", "lyricsTrack", "enabled", "offsetMs", "styleId", "exportVisible", "events")) {
+        for (key in listOf("format", "fps", "sampleRate", "frameIndex", "ptsUs", "sourceArtworkRef", "sourceArtworkSha256", "derivedAssets", "audioSidecarRef", "layers", "lyricsTrack", "enabled", "offsetMs", "styleId", "exportVisible", "events", "timeline", "liquidMirror", "beatDecay", "exportPresetId")) {
             assertTrue("Missing $key in project JSON", json.contains("\"$key\""))
         }
         val back = parseProjectJson(json)
@@ -268,6 +291,117 @@ class EngineContractTest {
         assertTrue(Histogram.compare(h, h).ok)
         val white = ByteArray(64 * 4) { i -> if (i % 4 == 3) 255.toByte() else 250.toByte() }
         assertFalse(Histogram.compare(h, Histogram.fromRgba(white, 16)).ok)
+    }
+
+    @Test
+    fun timelineRoundTripsWithWebFieldNames() {
+        val p = project()
+        assertNotNull(p.timeline)
+        assertEquals(1, p.timeline!!.effects.size)
+        assertEquals(TimelineEffectKind.liquidMirror, p.timeline!!.effects[0].kind)
+        assertEquals("youtube", p.timeline!!.exportPresetId)
+        val back = parseProjectJson(p.toJson())
+        assertEquals(p.timeline, back.timeline)
+        // A timeline written by Web Studio must decode on Android unchanged.
+        val webTimeline = """{"clips":[{"id":"clip-a","assetRef":"clips/a.png","name":"Photo","startSec":0.0,"endSec":4.0,"layer":0,"transition":"splatWipe","transitionSec":0.6,"opacity":1.0,"scale":1.0}],"effects":[{"id":"fx-1","kind":"drizzle","intensity":0.6,"startSec":0.0,"endSec":8.0,"enabled":true,"beatDecay":5},{"id":"fx-2","kind":"bubbles","intensity":0.6,"startSec":0.0,"endSec":8.0,"enabled":true,"beatDecay":4},{"id":"fx-3","kind":"liquidMirror","intensity":0.7,"startSec":0.0,"endSec":8.0,"enabled":true,"beatDecay":3}],"overlays":[{"id":"overlay-1","kind":"text","text":"TONE-SPLAT","startSec":0.0,"endSec":4.0,"x":0.5,"y":0.16,"size":0.07,"color":"#ffffff"}],"beats":[{"id":"beat-1","timeSec":0.5,"source":"auto","strength":0.9}],"cutMode":"bar","lengthMode":"30","snapToBeats":true,"sectionIntensity":true,"exportPresetId":"tiktok-reels-shorts"}"""
+        val parsed = StudioJson.decodeFromString<TimelineState>(webTimeline)
+        assertEquals(TimelineLengthMode.s30, parsed.lengthMode)
+        assertEquals(TransitionKind.splatWipe, parsed.clips[0].transition)
+        assertEquals(OverlayKind.text, parsed.overlays[0].kind)
+        assertEquals(3, parsed.effects.size)
+        val round = parseProjectJson(p.copy(timeline = parsed).toJson())
+        assertEquals(parsed, round.timeline)
+        assertTrue(validateTimeline(round.timeline, round.durationSec).isEmpty())
+        assertTrue(ensureTimeline(null, 8.0).effects.map { it.kind } == listOf(TimelineEffectKind.liquidMirror))
+    }
+
+    @Test
+    fun timelineEffectsStackPerKindAndHonorWindows() {
+        val t = TimelineState(
+            effects = listOf(
+                TimelineEffect("a", TimelineEffectKind.drizzle, 0.5, 0.0, 8.0, true, 5.0),
+                TimelineEffect("b", TimelineEffectKind.drizzle, 0.9, 0.0, 8.0, true, 2.0),
+                TimelineEffect("c", TimelineEffectKind.glitch, 0.5, 0.0, 8.0, false, 14.0),
+                TimelineEffect("d", TimelineEffectKind.bubbles, 0.5, 0.0, 2.0, true, 4.0),
+            )
+        )
+        val frame = AudioFeatureFrame(1.0, 30, 0.8, 0.4, 0.2, 0.5, 0.9, 0.25, -1)
+        val high = resolveTimelineEffects(t, 1.0, frame, 120.0, 1.0)
+        // Full-energy section: 0.9 * (0.55 + 0.85) clamps to 1.0. Stacked copies take the max.
+        assertEquals(1.0, high.values[TimelineEffectKind.drizzle]!!, 1e-9)
+        assertEquals(0.0, high.values[TimelineEffectKind.glitch] ?: 0.0, 0.0)
+        assertEquals(maxOf(beatEnvelope(0.25, 0.5, 5.0), beatEnvelope(0.25, 0.5, 2.0)), high.beat[TimelineEffectKind.drizzle]!!, 1e-9)
+        val mid = resolveTimelineEffects(t, 1.0, frame, 120.0, 0.5).values[TimelineEffectKind.drizzle]!!
+        assertEquals(0.9 * (0.55 + 0.85 * 0.5), mid, 1e-9)
+        assertEquals(null, resolveTimelineEffects(t, 2.5, frame, 120.0, 1.0).values[TimelineEffectKind.bubbles])
+        // Calm section scales every drive down.
+        val calm = resolveTimelineEffects(t, 1.0, frame, 120.0, 0.0).values[TimelineEffectKind.drizzle]!!
+        assertEquals(0.9 * 0.55, calm, 1e-9)
+        val u = high.toUniforms()
+        assertEquals(1.0f, u.fxA[1], 1e-6f)
+        assertEquals(0.5f * (0.55f + 0.85f), u.fxA[2], 1e-5f)
+        assertEquals(0.0f, u.fxA[3], 1e-6f)
+        assertEquals(0.0f, u.fxB[0], 1e-6f)
+    }
+
+    @Test
+    fun timelineBeatsClipsAndLengthFollowWebMath() {
+        val frames = (0 until 120).map { i ->
+            AudioFeatureFrame(i / 30.0, i, 0.5, 0.3, 0.2, 0.5, if (i == 30) 0.9 else 0.1, (i % 15) / 15.0, -1)
+        }
+        val beats = detectBeats(frames, 30)
+        assertEquals(7, beats.size)
+        assertEquals(0.5, beats[0].timeSec, 1e-9)
+        assertEquals(true, beats.all { it.source == "auto" })
+        val clips = listOf(
+            TimelineClip("c1", "clips/a.png", "A", 0.0, 1.0, 0, TransitionKind.cut, 0.0, 1.0, 1.0),
+            TimelineClip("c2", "clips/b.png", "B", 1.0, 2.0, 1, TransitionKind.fade, 0.6, 1.0, 1.0),
+        )
+        val arranged = arrangeClipsToBeats(clips, beats, TimelineCutMode.bar, 4.0)
+        assertEquals(0.0, arranged[0].startSec, 1e-9)
+        assertEquals(0.5, arranged[0].endSec, 1e-9)
+        assertEquals(0.5, arranged[1].startSec, 1e-9)
+        assertEquals(4.0, arranged[1].endSec, 1e-9)
+        assertEquals(8.0, exportDurationSec(TimelineLengthMode.s15, 8.0), 0.0)
+        assertEquals(15.0, exportDurationSec(TimelineLengthMode.s15, 20.0), 0.0)
+        assertEquals(30.0, exportDurationSec(TimelineLengthMode.s30, 45.0), 0.0)
+        assertEquals(20.0, exportDurationSec(TimelineLengthMode.s30, 20.0), 0.0)
+        assertEquals(20.0, exportDurationSec(TimelineLengthMode.whole, 20.0), 0.0)
+        val bad = TimelineState(effects = listOf(TimelineEffect("x", TimelineEffectKind.drizzle, 1.5, 0.0, 8.0, true, 5.0)))
+        assertTrue(validateTimeline(bad, 8.0).any { it.contains("intensity") })
+        assertTrue(validateTimeline(bad.copy(effects = emptyList()), 8.0).isEmpty())
+    }
+
+    @Test
+    fun clipEditingSectionsAndOrdering() {
+        val frames = (0 until 240).map { i ->
+            val high = i >= 120
+            AudioFeatureFrame(i / 30.0, i, if (high) 0.9 else 0.1, 0.3, 0.2, if (high) 0.9 else 0.15, 0.1, 0.0, -1)
+        }
+        val sections = detectSections(frames, 30, 8.0)
+        assertEquals(2, sections.size)
+        assertEquals(0.0, sections.first().startSec, 1e-9)
+        assertEquals(8.0, sections.last().endSec, 1e-9)
+        assertTrue(sections.last().energy > sections.first().energy)
+        assertTrue(sections.first().label.startsWith("CALM"))
+        assertTrue(sections.last().label.startsWith("PEAK"))
+        val clips = listOf(
+            TimelineClip("a", "clips/a.png", "A", 0.0, 2.0, 0, TransitionKind.cut, 0.0, 1.0, 1.0),
+            TimelineClip("b", "clips/b.mp4", "B", 2.0, 5.0, 1, TransitionKind.fade, 0.6, 1.0, 1.0, mediaType = "video", sourceStartSec = 0.5),
+        )
+        assertEquals("a", bringClipToFront(clips, "a").maxBy { it.layer }.id)
+        assertEquals("a", sendClipToBack(clips, "a").minBy { it.layer }.id)
+        val trimmed = trimClipStart(clips[1], 3.0)
+        assertEquals(3.0, trimmed.startSec, 1e-9)
+        assertEquals(1.5, trimmed.sourceStartSec!!, 1e-9)
+        // Trimming the start of a video cannot move the source offset below zero.
+        assertEquals(0.0, trimClipStart(clips[1], 1.0).sourceStartSec!!, 1e-9)
+        val arranged = arrangeClipsToSections(clips, sections, 8.0)
+        assertEquals(2, arranged.size)
+        assertEquals(sections[0].startSec, arranged[0].startSec, 1e-9)
+        assertEquals(sections[0].endSec, arranged[0].endSec, 1e-9)
+        assertEquals(sections[1].startSec, arranged[1].startSec, 1e-9)
+        assertEquals(8.0, arranged[1].endSec, 1e-9)
     }
 
     @Test

@@ -1,432 +1,518 @@
 package com.tonesplat.studio.engine
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Android twin of the shared timeline model: clips, stackable effects, beat markers,
- * cut/length modes, and export presets. Pure Kotlin, no Android dependencies, so the
- * same names and math can run in unit tests and mirror the web timeline one-to-one.
- *
- * The canonical GLSL shader is shared, so Android gets the visual effects through the
- * same shader once uniforms exist there. Android renderer uniform wiring is NOT YET
- * connected: StudioRenderer.drawFrame currently takes only StudioProject +
- * AudioFeatureFrame, and feeding it resolved timeline effects needs a signature change
- * plus caller updates in UI/export code. Until that lands, [resolveEffectsAtTime]
- * output is the contract the renderer will consume (one drive value per effect kind),
- * and nothing here claims the effects are visible on Android yet.
+ * Android twin of the shared web timeline model. Field names and JSON values match
+ * `packages/engine-core/src/timeline.ts` one-to-one, so a .tsplat bundle written by
+ * Web Studio keeps its clips, stacked effects, overlays, beats, cut length and export
+ * shape on Android, and the reverse. Resolution functions below mirror the TypeScript
+ * math; StudioRenderer consumes [TimelineUniforms] to drive the canonical shader.
  */
 
 // ---- Clips ----
 
 @Serializable
-enum class ClipKind { photo, video, artwork, camera }
+enum class TransitionKind { cut, fade, slide, zoom, splatWipe }
 
-@Serializable
-enum class ClipTransition { cut, crossfade, dipToBlack, zoomPunch, glitchCut }
-
-/**
- * One placed clip on the timeline. Photos are placed pause-to-place: playback pauses,
- * the user drops a photo at the playhead ([startSec]), and it holds for [durationSec]
- * (usually snapped to the next beat/bar by [arrangeClipsToBeats]) before the next clip.
- */
 @Serializable
 data class TimelineClip(
-    val clipId: String,
-    val kind: ClipKind,
-    val sourceRef: String,
+    val id: String,
+    val assetRef: String,
+    val name: String,
     val startSec: Double,
-    val durationSec: Double,
-    val trimStartSec: Double = 0.0,
-    val transitionIn: ClipTransition = ClipTransition.crossfade,
-    val transitionDurationSec: Double = 0.25,
-    val scale: Double = 1.0,
-    val offsetX: Double = 0.0,
-    val offsetY: Double = 0.0,
+    val endSec: Double,
+    val layer: Int,
+    val transition: TransitionKind,
+    val transitionSec: Double,
+    val opacity: Double,
+    val scale: Double,
+    val mediaType: String? = null,
+    val sourceStartSec: Double? = null,
 ) {
-    val endSec: Double get() = startSec + durationSec
+    val isVideo: Boolean get() = mediaType == "video"
 }
 
 // ---- Stackable effects ----
 
-/**
- * Every stackable timeline effect. Each instance in a stack carries its own beat
- * envelope decay, so stacked effects each do their own thing inside the beat instead
- * of all pulsing in lockstep.
- */
 @Serializable
 enum class TimelineEffectKind {
-    liquidMirror,
-    drizzleRain,
-    bubbles,
-    beatPulse,
-    shake,
-    glitch,
-    grain,
-    vignette,
-    lightLeak,
-    sparkles,
-    kaleidoscope,
-    neon,
-    splatBurst,
-    blurSharpen,
-    grade,
+    beatPulse, shake, glitch, filmGrain, vignette, lightLeak, sparkles, kaleidoscope, neonGlow,
+    splatBurst, blur, sharpen, liquidMirror, drizzle, bubbles, gradeWarm, gradeCold, gradeNoir, gradeVivid,
 }
 
-@Serializable
-enum class ColorGrade { none, warm, cool, vivid, mono, vintage, tealOrange, pastel }
+enum class EffectGroup { liquid, motion, texture, grade }
 
-/**
- * One effect in the stack. [intensity] is the steady amount; on each beat the effect
- * additionally surges by [beatSensitivity] times its own envelope
- * `exp(-secondsSinceBeat * beatDecay)`, so a fast-decay glitch snaps and dies while a
- * slow-decay light leak breathes across the whole beat.
- *
- * [params] holds kind-specific numbers (drizzle density/speed, bubble count/size,
- * kaleidoscope segments, blur radius sign, ...). [grade] only applies to
- * [TimelineEffectKind.grade].
- */
+data class EffectLibraryEntry(
+    val kind: TimelineEffectKind,
+    val label: String,
+    val hint: String,
+    val defaultIntensity: Double,
+    /** Beat envelope decay: higher = snappier. Each effect hits the beat its own way. */
+    val beatDecay: Double,
+    val group: EffectGroup,
+)
+
+val EFFECT_LIBRARY: List<EffectLibraryEntry> = listOf(
+    EffectLibraryEntry(TimelineEffectKind.liquidMirror, "Liquid Mirror", "Music moves the surface: bass waves, mids flow, highs shimmer", 0.7, 3.0, EffectGroup.liquid),
+    EffectLibraryEntry(TimelineEffectKind.drizzle, "Drizzle Rain", "Rain streaks and sliding drops surge on the beat", 0.6, 5.0, EffectGroup.liquid),
+    EffectLibraryEntry(TimelineEffectKind.bubbles, "Bubbles", "Bubbles rise, swell and pop with the bass", 0.6, 4.0, EffectGroup.liquid),
+    EffectLibraryEntry(TimelineEffectKind.beatPulse, "Beat Pulse", "Zoom kick on every beat", 0.55, 9.0, EffectGroup.motion),
+    EffectLibraryEntry(TimelineEffectKind.shake, "Shake", "Camera shake on hits", 0.4, 12.0, EffectGroup.motion),
+    EffectLibraryEntry(TimelineEffectKind.glitch, "Glitch", "RGB split and slice jumps", 0.5, 14.0, EffectGroup.motion),
+    EffectLibraryEntry(TimelineEffectKind.kaleidoscope, "Kaleidoscope", "Mirror-fold the picture", 0.6, 2.0, EffectGroup.motion),
+    EffectLibraryEntry(TimelineEffectKind.splatBurst, "Splat Burst", "Paint splatter bursts on drops", 0.55, 8.0, EffectGroup.texture),
+    EffectLibraryEntry(TimelineEffectKind.sparkles, "Sparkles", "Twinkling star particles", 0.55, 6.0, EffectGroup.texture),
+    EffectLibraryEntry(TimelineEffectKind.lightLeak, "Light Leak", "Warm film light washing in", 0.45, 2.0, EffectGroup.texture),
+    EffectLibraryEntry(TimelineEffectKind.filmGrain, "Film Grain", "Analog grain", 0.4, 1.0, EffectGroup.texture),
+    EffectLibraryEntry(TimelineEffectKind.vignette, "Vignette", "Darkened edges, focus centre", 0.5, 1.0, EffectGroup.texture),
+    EffectLibraryEntry(TimelineEffectKind.neonGlow, "Neon Glow", "Glowing edges", 0.55, 5.0, EffectGroup.texture),
+    EffectLibraryEntry(TimelineEffectKind.blur, "Soft Blur", "Dreamy soft focus", 0.4, 2.0, EffectGroup.texture),
+    EffectLibraryEntry(TimelineEffectKind.sharpen, "Sharpen", "Crisp detail pop", 0.5, 4.0, EffectGroup.texture),
+    EffectLibraryEntry(TimelineEffectKind.gradeWarm, "Warm Grade", "Golden warm colour", 0.6, 1.0, EffectGroup.grade),
+    EffectLibraryEntry(TimelineEffectKind.gradeCold, "Cold Grade", "Icy blue colour", 0.6, 1.0, EffectGroup.grade),
+    EffectLibraryEntry(TimelineEffectKind.gradeNoir, "Noir Grade", "Black and white contrast", 0.8, 1.0, EffectGroup.grade),
+    EffectLibraryEntry(TimelineEffectKind.gradeVivid, "Vivid Grade", "Saturated pop colour", 0.6, 3.0, EffectGroup.grade),
+)
+
 @Serializable
 data class TimelineEffect(
-    val effectId: String,
+    val id: String,
     val kind: TimelineEffectKind,
-    val enabled: Boolean = true,
-    val intensity: Double = 0.5,
-    val beatSensitivity: Double = 0.5,
-    val beatDecay: Double = 6.0,
-    val startSec: Double = 0.0,
-    val durationSec: Double = -1.0, // -1 = active for the whole timeline
-    val seed: Int = 0,
-    val grade: ColorGrade = ColorGrade.none,
-    val params: Map<String, Double> = emptyMap(),
-) {
-    fun isActiveAt(timeSec: Double): Boolean =
-        enabled && timeSec >= startSec && (durationSec < 0.0 || timeSec < startSec + durationSec)
+    val intensity: Double,
+    val startSec: Double,
+    val endSec: Double,
+    val enabled: Boolean,
+    /** Per-effect beat envelope decay: higher = snappier hit on the beat. */
+    val beatDecay: Double,
+)
 
-    fun param(key: String, fallback: Double): Double = params[key]?.takeIf { it.isFinite() } ?: fallback
-}
+// ---- Overlays ----
 
-/** Sensible per-kind defaults: fast decay for hits, slow decay for atmosphere. */
-fun defaultTimelineEffect(kind: TimelineEffectKind, effectId: String = kind.name): TimelineEffect =
-    when (kind) {
-        // Default on: the liquid surface the whole timeline sits under. Slow decay so
-        // the height field breathes across the beat instead of snapping per hit.
-        TimelineEffectKind.liquidMirror -> TimelineEffect(
-            effectId, kind, intensity = 0.55, beatSensitivity = 0.65, beatDecay = 2.2,
-            params = mapOf("refraction" to 0.5, "caustics" to 0.45, "specular" to 0.5, "flowWarp" to 0.4),
-        )
-        TimelineEffectKind.drizzleRain -> TimelineEffect(
-            effectId, kind, intensity = 0.45, beatSensitivity = 0.6, beatDecay = 3.0,
-            params = mapOf("density" to 0.6, "speed" to 0.5, "dropSize" to 0.5, "slant" to 0.15),
-        )
-        TimelineEffectKind.bubbles -> TimelineEffect(
-            effectId, kind, intensity = 0.5, beatSensitivity = 0.7, beatDecay = 4.0,
-            params = mapOf("count" to 0.5, "size" to 0.5, "riseSpeed" to 0.45, "wobble" to 0.5),
-        )
-        TimelineEffectKind.beatPulse -> TimelineEffect(effectId, kind, intensity = 0.35, beatSensitivity = 1.0, beatDecay = 9.0)
-        TimelineEffectKind.shake -> TimelineEffect(effectId, kind, intensity = 0.0, beatSensitivity = 0.8, beatDecay = 14.0)
-        TimelineEffectKind.glitch -> TimelineEffect(effectId, kind, intensity = 0.0, beatSensitivity = 0.9, beatDecay = 18.0)
-        TimelineEffectKind.grain -> TimelineEffect(effectId, kind, intensity = 0.25, beatSensitivity = 0.25, beatDecay = 5.0)
-        TimelineEffectKind.vignette -> TimelineEffect(effectId, kind, intensity = 0.4, beatSensitivity = 0.2, beatDecay = 2.5)
-        TimelineEffectKind.lightLeak -> TimelineEffect(effectId, kind, intensity = 0.3, beatSensitivity = 0.5, beatDecay = 1.8)
-        TimelineEffectKind.sparkles -> TimelineEffect(effectId, kind, intensity = 0.35, beatSensitivity = 0.8, beatDecay = 7.0)
-        TimelineEffectKind.kaleidoscope -> TimelineEffect(
-            effectId, kind, intensity = 0.0, beatSensitivity = 0.4, beatDecay = 3.5,
-            params = mapOf("segments" to 6.0),
-        )
-        TimelineEffectKind.neon -> TimelineEffect(effectId, kind, intensity = 0.3, beatSensitivity = 0.6, beatDecay = 6.0)
-        TimelineEffectKind.splatBurst -> TimelineEffect(effectId, kind, intensity = 0.0, beatSensitivity = 1.0, beatDecay = 8.0)
-        TimelineEffectKind.blurSharpen -> TimelineEffect(
-            effectId, kind, intensity = 0.0, beatSensitivity = 0.5, beatDecay = 10.0,
-            params = mapOf("amount" to 0.0), // negative = blur, positive = sharpen
-        )
-        TimelineEffectKind.grade -> TimelineEffect(effectId, kind, intensity = 0.7, beatSensitivity = 0.0, beatDecay = 1.0)
-    }
+@Serializable
+enum class OverlayKind { text, star, bolt, splat, ring }
 
-/** The full default stack, in draw order (atmosphere first, grade last). */
-fun defaultEffectStack(): List<TimelineEffect> = listOf(
-    TimelineEffectKind.liquidMirror,
-    TimelineEffectKind.drizzleRain,
-    TimelineEffectKind.bubbles,
-    TimelineEffectKind.kaleidoscope,
-    TimelineEffectKind.blurSharpen,
-    TimelineEffectKind.neon,
-    TimelineEffectKind.sparkles,
-    TimelineEffectKind.splatBurst,
-    TimelineEffectKind.lightLeak,
-    TimelineEffectKind.beatPulse,
-    TimelineEffectKind.shake,
-    TimelineEffectKind.glitch,
-    TimelineEffectKind.grain,
-    TimelineEffectKind.vignette,
-    TimelineEffectKind.grade,
-).map { defaultTimelineEffect(it) }
+@Serializable
+data class TimelineOverlay(
+    val id: String,
+    val kind: OverlayKind,
+    val text: String,
+    val startSec: Double,
+    val endSec: Double,
+    val x: Double,
+    val y: Double,
+    val size: Double,
+    val color: String,
+)
 
-// ---- Beats, sections, cut/length modes ----
+// ---- Beats, cut/length modes, export presets ----
 
 @Serializable
 data class BeatMarker(
+    val id: String,
     val timeSec: Double,
-    val strength: Double = 1.0,
-    val beatInBar: Int = 0,
-    val barIndex: Int = 0,
-) {
-    val isDownbeat: Boolean get() = beatInBar == 0
-}
-
-/** A song section (intro/verse/chorus/...) with normalized energy 0..1. */
-@Serializable
-data class TimelineSection(
-    val label: String,
-    val startSec: Double,
-    val endSec: Double,
-    val energy: Double,
+    val source: String,
+    val strength: Double,
 )
 
 @Serializable
-enum class CutMode { everyBeat, everyTwoBeats, everyBar, everyTwoBars, halfBeat, manual }
+enum class TimelineCutMode { beat, twoBeats, bar, bigMoments }
 
+/** Web values are "15", "30", "60" and "whole". */
 @Serializable
-enum class LengthMode { fullSong, fifteenSeconds, thirtySeconds, sixtySeconds, custom }
+enum class TimelineLengthMode {
+    @SerialName("15") s15,
+    @SerialName("30") s30,
+    @SerialName("60") s60,
+    @SerialName("whole") whole,
+}
 
-fun lengthModeSeconds(mode: LengthMode, songDurationSec: Double, customSec: Double = 30.0): Double =
-    when (mode) {
-        LengthMode.fullSong -> max(0.0, songDurationSec)
-        LengthMode.fifteenSeconds -> min(15.0, max(0.0, songDurationSec))
-        LengthMode.thirtySeconds -> min(30.0, max(0.0, songDurationSec))
-        LengthMode.sixtySeconds -> min(60.0, max(0.0, songDurationSec))
-        LengthMode.custom -> min(max(0.0, customSec), max(0.0, songDurationSec))
-    }
-
-// ---- Export presets ----
-
-@Serializable
-enum class ExportPreset(
+data class TimelineExportPreset(
+    val id: String,
     val label: String,
-    val aspectRatio: String,
     val width: Int,
     val height: Int,
-) {
-    vertical9x16("Vertical 9:16", "9:16", 1080, 1920),
-    wide16x9("Wide 16:9", "16:9", 1920, 1080),
-    square1x1("Square 1:1", "1:1", 1080, 1080),
-    portrait4x5("Portrait 4:5", "4:5", 1080, 1350),
-}
+    val aspect: String,
+    val captionSafeBottom: Double,
+)
 
-// ---- Timeline ----
+val TIMELINE_EXPORT_PRESETS: List<TimelineExportPreset> = listOf(
+    TimelineExportPreset("tiktok-reels-shorts", "TikTok / Reels / Shorts · 9:16", 1080, 1920, "9:16", 0.2),
+    TimelineExportPreset("youtube", "YouTube · 16:9", 1920, 1080, "16:9", 0.08),
+    TimelineExportPreset("square", "Square · 1:1", 1080, 1080, "1:1", 0.12),
+    TimelineExportPreset("feed-45", "Feed · 4:5", 1080, 1350, "4:5", 0.14),
+)
 
+/** Song-first timeline: the song defines length; photos/effects/overlays sit on it. */
 @Serializable
-data class Timeline(
+data class TimelineState(
     val clips: List<TimelineClip> = emptyList(),
-    val effects: List<TimelineEffect> = defaultEffectStack(),
-    val beatMarkers: List<BeatMarker> = emptyList(),
-    val sections: List<TimelineSection> = emptyList(),
-    val cutMode: CutMode = CutMode.everyBeat,
-    val lengthMode: LengthMode = LengthMode.fullSong,
-    val exportPreset: ExportPreset = ExportPreset.vertical9x16,
-    val durationSec: Double = 0.0,
+    val effects: List<TimelineEffect> = emptyList(),
+    val overlays: List<TimelineOverlay> = emptyList(),
+    val beats: List<BeatMarker> = emptyList(),
+    val cutMode: TimelineCutMode = TimelineCutMode.bar,
+    val lengthMode: TimelineLengthMode = TimelineLengthMode.whole,
+    val snapToBeats: Boolean = true,
+    val sectionIntensity: Boolean = true,
+    val exportPresetId: String = "youtube",
 )
 
-fun sectionEnergyAt(timeline: Timeline, timeSec: Double): Double {
-    val section = timeline.sections.firstOrNull { timeSec >= it.startSec && timeSec < it.endSec }
-        ?: timeline.sections.lastOrNull { timeSec >= it.endSec }
-        ?: return 0.5
-    return clamp01(section.energy)
+private var timelineIdCounter = 0L
+
+fun timelineId(prefix: String): String {
+    timelineIdCounter += 1
+    return "$prefix-${System.currentTimeMillis().toString(36)}-${timelineIdCounter.toString(36)}"
 }
 
-/**
- * Beat envelope for one effect at [timeSec]: sharp attack on the most recent beat,
- * exponential release at the effect's own [TimelineEffect.beatDecay] rate. Downbeats
- * hit at full marker strength; off-beats are scaled down so bars breathe.
- */
-fun beatEnvelopeAt(timeline: Timeline, effect: TimelineEffect, timeSec: Double): Double {
-    val beat = timeline.beatMarkers.lastOrNull { it.timeSec <= timeSec } ?: return 0.0
-    val sinceBeat = timeSec - beat.timeSec
-    val accent = clamp01(beat.strength) * if (beat.isDownbeat) 1.0 else 0.75
-    return clamp01(accent * exp(-sinceBeat * max(0.0, effect.beatDecay)))
-}
+private fun entryFor(kind: TimelineEffectKind): EffectLibraryEntry =
+    EFFECT_LIBRARY.firstOrNull { it.kind == kind } ?: EFFECT_LIBRARY.first()
 
-data class ResolvedTimelineEffect(
-    val effectId: String,
-    val kind: TimelineEffectKind,
-    val drive: Double,
-    val beatEnvelope: Double,
-    val sectionEnergy: Double,
-    val seed: Int,
-    val grade: ColorGrade,
-    val params: Map<String, Double>,
-)
-
-/**
- * Resolve the whole stack at [timeSec]. Drive = steady intensity plus the effect's
- * own beat surge, scaled by section energy so choruses hit harder than verses:
- * `drive = clamp01((intensity + beatSensitivity * envelope) * (0.55 + 0.45 * energy))`.
- * Inactive/disabled effects resolve to drive 0 rather than disappearing, so the
- * renderer uniform set stays stable frame to frame.
- */
-fun resolveEffectsAtTime(timeline: Timeline, timeSec: Double): List<ResolvedTimelineEffect> {
-    val energy = sectionEnergyAt(timeline, timeSec)
-    val energyScale = 0.55 + 0.45 * energy
-    return timeline.effects.map { effect ->
-        val envelope = if (effect.isActiveAt(timeSec)) beatEnvelopeAt(timeline, effect, timeSec) else 0.0
-        val drive = if (effect.isActiveAt(timeSec)) {
-            clamp01((clamp01(effect.intensity) + clamp01(effect.beatSensitivity) * envelope) * energyScale)
-        } else {
-            0.0
-        }
-        ResolvedTimelineEffect(
-            effectId = effect.effectId,
-            kind = effect.kind,
-            drive = drive,
-            beatEnvelope = envelope,
-            sectionEnergy = energy,
-            seed = effect.seed,
-            grade = effect.grade,
-            params = effect.params,
-        )
-    }
-}
-
-// ---- Active clip + transition ----
-
-data class ActiveClip(
-    val clip: TimelineClip,
-    val index: Int,
-    val localTimeSec: Double,
-    val progress: Double,
-    val previousClip: TimelineClip?,
-    /** 0 = still fully on [previousClip], 1 = fully on [clip]; 1 when there is no transition. */
-    val transitionProgress: Double,
-)
-
-/** The clip showing at [timeSec], or null before the first clip / in a gap / past the end. */
-fun activeClipAtTime(timeline: Timeline, timeSec: Double): ActiveClip? {
-    val sorted = timeline.clips.sortedBy { it.startSec }
-    val index = sorted.indexOfFirst { timeSec >= it.startSec && timeSec < it.endSec }
-    if (index < 0) return null
-    val clip = sorted[index]
-    val local = timeSec - clip.startSec
-    val previous = sorted.getOrNull(index - 1)?.takeIf { abs(it.endSec - clip.startSec) < 1e-6 }
-    val transitionProgress = when {
-        previous == null || clip.transitionIn == ClipTransition.cut -> 1.0
-        clip.transitionDurationSec <= 0.0 -> 1.0
-        else -> clamp01(local / clip.transitionDurationSec)
-    }
-    return ActiveClip(
-        clip = clip,
-        index = index,
-        localTimeSec = local,
-        progress = if (clip.durationSec > 0.0) clamp01(local / clip.durationSec) else 1.0,
-        previousClip = if (transitionProgress < 1.0) previous else null,
-        transitionProgress = transitionProgress,
+fun createTimelineEffect(kind: TimelineEffectKind, startSec: Double, endSec: Double): TimelineEffect {
+    val entry = entryFor(kind)
+    return TimelineEffect(
+        id = timelineId("fx"),
+        kind = kind,
+        intensity = entry.defaultIntensity,
+        startSec = max(0.0, startSec),
+        endSec = max(startSec + 0.1, endSec),
+        enabled = true,
+        beatDecay = entry.beatDecay,
     )
 }
 
-// ---- Beat snapping + arranging ----
+/** Default timeline: liquid mirror on, so the music moves the video from the first frame. */
+fun defaultTimeline(durationSec: Double): TimelineState = TimelineState(
+    clips = emptyList(),
+    effects = listOf(createTimelineEffect(TimelineEffectKind.liquidMirror, 0.0, max(0.1, durationSec))),
+    overlays = emptyList(),
+    beats = emptyList(),
+    cutMode = TimelineCutMode.bar,
+    lengthMode = TimelineLengthMode.whole,
+    snapToBeats = true,
+    sectionIntensity = true,
+    exportPresetId = "youtube",
+)
 
-/** Snap [timeSec] to the nearest beat marker within [toleranceSec]; unchanged if none is close. */
-fun snapToBeat(timeSec: Double, beatMarkers: List<BeatMarker>, toleranceSec: Double = 0.18): Double {
-    val nearest = beatMarkers.minByOrNull { abs(it.timeSec - timeSec) } ?: return timeSec
-    return if (abs(nearest.timeSec - timeSec) <= toleranceSec) nearest.timeSec else timeSec
+/** Rehydrate an optional/incomplete timeline, same defaults as the web studio. */
+fun ensureTimeline(timeline: TimelineState?, durationSec: Double): TimelineState {
+    val base = defaultTimeline(durationSec)
+    if (timeline == null) return base
+    return timeline.copy(
+        clips = timeline.clips,
+        effects = timeline.effects,
+        overlays = timeline.overlays,
+        beats = timeline.beats,
+    )
 }
 
-private fun cutStepBeats(mode: CutMode, beatsPerBar: Int): Int = when (mode) {
-    CutMode.everyBeat -> 1
-    CutMode.everyTwoBeats -> 2
-    CutMode.everyBar -> max(1, beatsPerBar)
-    CutMode.everyTwoBars -> max(1, beatsPerBar) * 2
-    CutMode.halfBeat -> 1 // half-beat cuts subdivide the interval below
-    CutMode.manual -> 0
-}
+// ---- Beats ----
 
 /**
- * Lay clips end-to-end on beat boundaries starting at [startSec]. Each clip lasts
- * until the next cut point for [cutMode]; when markers run out, the last known beat
- * interval is extrapolated so late clips still land on the grid. Manual mode returns
- * the clips untouched. Clip order and identity are preserved; only start/duration move.
+ * Auto beat markers from the precomputed feature frames: beatPhase wraps at each beat;
+ * strength comes from the transient (onset) envelope at that frame.
  */
-fun arrangeClipsToBeats(
-    clips: List<TimelineClip>,
-    beatMarkers: List<BeatMarker>,
-    cutMode: CutMode,
-    startSec: Double = 0.0,
-    beatsPerBar: Int = 4,
-): List<TimelineClip> {
-    if (clips.isEmpty() || cutMode == CutMode.manual) return clips
-    val markers = beatMarkers.filter { it.timeSec >= startSec - 1e-9 }.sortedBy { it.timeSec }
-    if (markers.isEmpty()) return clips
-
-    val step = cutStepBeats(cutMode, beatsPerBar)
-    val fallbackInterval = if (markers.size >= 2) {
-        val intervals = markers.zipWithNext { a, b -> b.timeSec - a.timeSec }.filter { it > 0.0 }
-        if (intervals.isEmpty()) 0.5 else intervals.sorted()[intervals.size / 2]
-    } else {
-        0.5
-    }
-
-    // Cut points: every `step`-th marker from the first, extrapolated past the end.
-    fun cutPoint(n: Int): Double {
-        val markerIndex = n * step
-        return if (markerIndex < markers.size) {
-            markers[markerIndex].timeSec
-        } else {
-            val extraBeats = markerIndex - (markers.size - 1)
-            markers.last().timeSec + extraBeats * fallbackInterval
+fun detectBeats(frames: List<AudioFeatureFrame>, fps: Int): List<BeatMarker> {
+    val beats = ArrayList<BeatMarker>()
+    for (i in 1 until frames.size) {
+        val prev = frames[i - 1].beatPhase
+        val cur = frames[i].beatPhase
+        if (cur < prev - 0.5) {
+            val strength = clamp01(0.35 + frames[i].transient * 0.65)
+            beats.add(BeatMarker("beat-$i", i.toDouble() / fps, "auto", strength))
         }
     }
-
-    return clips.mapIndexed { i, clip ->
-        val start: Double
-        val end: Double
-        if (cutMode == CutMode.halfBeat) {
-            // Two clips per beat: even clips start on the beat, odd clips mid-beat.
-            val beatStart = cutPoint(i / 2)
-            val beatEnd = cutPoint(i / 2 + 1)
-            val mid = (beatStart + beatEnd) / 2.0
-            if (i % 2 == 0) { start = beatStart; end = mid } else { start = mid; end = beatEnd }
-        } else {
-            start = cutPoint(i)
-            end = cutPoint(i + 1)
+    if (beats.isEmpty() && frames.isNotEmpty()) {
+        val sorted = frames.withIndex().sortedByDescending { it.value.transient }
+        val taken = ArrayList<Double>()
+        for ((i, f) in sorted) {
+            if (f.transient < 0.35 || taken.size >= 256) break
+            val timeSec = i.toDouble() / fps
+            if (taken.any { abs(it - timeSec) < 0.3 }) continue
+            taken.add(timeSec)
+            beats.add(BeatMarker("beat-$i", timeSec, "auto", clamp01(f.transient)))
         }
-        clip.copy(startSec = start, durationSec = max(0.01, end - start))
+        beats.sortBy { it.timeSec }
+    }
+    return beats
+}
+
+fun snapToBeat(timeSec: Double, beats: List<BeatMarker>, toleranceSec: Double = 0.18): Double {
+    var best = timeSec
+    var bestDist = toleranceSec
+    for (beat in beats) {
+        val d = abs(beat.timeSec - timeSec)
+        if (d < bestDist) { bestDist = d; best = beat.timeSec }
+    }
+    return best
+}
+
+/** Cut points for a cut mode: every beat, every 2 beats, every bar (4), or big moments only. */
+fun cutPoints(beats: List<BeatMarker>, mode: TimelineCutMode, durationSec: Double): List<Double> {
+    val times = beats.map { it.timeSec }.filter { it > 0.05 && it < durationSec - 0.05 }
+    val picked: List<Double> = when (mode) {
+        TimelineCutMode.beat -> times
+        TimelineCutMode.twoBeats -> times.filterIndexed { i, _ -> i % 2 == 0 }
+        TimelineCutMode.bar -> times.filterIndexed { i, _ -> i % 4 == 0 }
+        TimelineCutMode.bigMoments -> beats.filter { it.strength >= 0.75 }.map { it.timeSec }.filter { it > 0.05 && it < durationSec - 0.05 }
+    }
+    return listOf(0.0) + picked + listOf(durationSec)
+}
+
+/** Spread clips across the song on the beat. Clip i fills segment i. */
+fun arrangeClipsToBeats(clips: List<TimelineClip>, beats: List<BeatMarker>, mode: TimelineCutMode, durationSec: Double): List<TimelineClip> {
+    if (clips.isEmpty()) return clips
+    var points = cutPoints(beats, mode, durationSec)
+    if (points.size - 1 < clips.size) {
+        points = List(clips.size + 1) { i -> durationSec * i / clips.size }
+    }
+    val sorted = clips.sortedWith(compareBy<TimelineClip> { it.layer }.thenBy { it.startSec })
+    return sorted.mapIndexed { i, clip ->
+        val seg = min(i, points.size - 2)
+        val startSec = points[seg]
+        val endSec = if (i == sorted.size - 1) durationSec else points[seg + 1]
+        clip.copy(startSec = startSec, endSec = max(startSec + 0.1, endSec), layer = i)
     }
 }
+
+/** Place a photo at the playhead: fills to the next cut or 4 s. */
+fun placeClipAt(clip: TimelineClip, playheadSec: Double, beats: List<BeatMarker>, snap: Boolean, durationSec: Double): TimelineClip {
+    val startSec = max(0.0, min(durationSec - 0.1, if (snap) snapToBeat(playheadSec, beats) else playheadSec))
+    val nextBeat = beats.firstOrNull { it.timeSec > startSec + 1.2 }
+    val endSec = min(durationSec, max(startSec + 0.5, nextBeat?.timeSec ?: (startSec + 4.0)))
+    return clip.copy(startSec = startSec, endSec = endSec)
+}
+
+fun moveClip(clip: TimelineClip, startSec: Double, durationSec: Double): TimelineClip {
+    val len = clip.endSec - clip.startSec
+    val start = max(0.0, min(durationSec - len, startSec))
+    return clip.copy(startSec = start, endSec = start + len)
+}
+
+fun trimClip(clip: TimelineClip, edge: String, timeSec: Double, durationSec: Double): TimelineClip =
+    if (edge == "start") clip.copy(startSec = max(0.0, min(clip.endSec - 0.1, timeSec)))
+    else clip.copy(endSec = min(durationSec, max(clip.startSec + 0.1, timeSec)))
+
+fun splitClip(clip: TimelineClip, timeSec: Double): List<TimelineClip> {
+    if (timeSec <= clip.startSec + 0.05 || timeSec >= clip.endSec - 0.05) return listOf(clip)
+    val first = clip.copy(endSec = timeSec)
+    val second = clip.copy(
+        id = timelineId("clip"),
+        startSec = timeSec,
+        transition = TransitionKind.cut,
+        transitionSec = 0.0,
+        sourceStartSec = (clip.sourceStartSec ?: 0.0) + (timeSec - clip.startSec),
+    )
+    return listOf(first, second)
+}
+
+fun reorderClip(clips: List<TimelineClip>, clipId: String, direction: Int): List<TimelineClip> {
+    val sorted = clips.sortedBy { it.layer }.toMutableList()
+    val idx = sorted.indexOfFirst { it.id == clipId }
+    val swap = idx + direction
+    if (idx < 0 || swap < 0 || swap >= sorted.size) return clips
+    val tmp = sorted[idx]; sorted[idx] = sorted[swap]; sorted[swap] = tmp
+    return sorted.mapIndexed { i, c -> c.copy(layer = i) }
+}
+
+// ---- Active clips + transitions ----
+
+data class ActiveClipPair(
+    val current: TimelineClip?,
+    val next: TimelineClip?,
+    val progress: Double,
+    val transition: TransitionKind,
+)
+
+/** Which clip is on screen at timeSec and whether a transition is running. Highest layer wins. */
+fun activeClipsAt(clips: List<TimelineClip>, timeSec: Double): ActiveClipPair {
+    val sorted = clips.sortedBy { it.layer }
+    val active = sorted.filter { timeSec >= it.startSec && timeSec < it.endSec }
+    val current = active.lastOrNull()
+    if (current != null && current.transition != TransitionKind.cut && current.transitionSec > 0.0) {
+        val into = timeSec - current.startSec
+        if (into < current.transitionSec) {
+            val previous = sorted.reversed().firstOrNull {
+                it.id != current.id && it.endSec >= current.startSec - 0.001 && it.startSec < current.startSec
+            }
+            val prog = clamp01(into / current.transitionSec)
+            return if (previous != null) ActiveClipPair(previous, current, prog, current.transition)
+            else ActiveClipPair(null, current, prog, current.transition)
+        }
+    }
+    return ActiveClipPair(current, null, 0.0, TransitionKind.cut)
+}
+
+fun transitionCode(kind: TransitionKind): Int = when (kind) {
+    TransitionKind.cut -> 0; TransitionKind.fade -> 1; TransitionKind.slide -> 2; TransitionKind.zoom -> 3; TransitionKind.splatWipe -> 4
+}
+
+// ---- Energy + beat envelope + effect resolution ----
+
+/** Smoothed song energy around t: calm verse low, chorus/drop high. */
+fun sectionEnergyAt(frames: List<AudioFeatureFrame>, fps: Int, timeSec: Double): Double {
+    if (frames.isEmpty()) return 0.5
+    val centre = (timeSec * fps).roundToInt()
+    val half = max(1, (fps * 1.5).roundToInt())
+    var sum = 0.0
+    var count = 0
+    for (i in max(0, centre - half)..min(frames.size - 1, centre + half)) {
+        sum += frames[i].rms * 0.7 + frames[i].bass * 0.3
+        count += 1
+    }
+    return clamp01(if (count > 0) sum / count else 0.5)
+}
+
+/** Beat envelope: 1 on the beat, exponential decay after. Own decay per effect. */
+fun beatEnvelope(beatPhase: Double, beatPeriodSec: Double, decay: Double): Double {
+    val sinceBeat = max(0.0, beatPhase) * max(0.05, beatPeriodSec)
+    return exp(-sinceBeat * max(0.1, decay))
+}
+
+data class ResolvedTimelineFx(
+    val values: Map<TimelineEffectKind, Double>,
+    val beat: Map<TimelineEffectKind, Double>,
+)
+
+fun resolveTimelineEffects(
+    timeline: TimelineState,
+    timeSec: Double,
+    frame: AudioFeatureFrame?,
+    bpm: Double,
+    energy: Double,
+): ResolvedTimelineFx {
+    val values = HashMap<TimelineEffectKind, Double>()
+    val beat = HashMap<TimelineEffectKind, Double>()
+    val sectionScale = if (timeline.sectionIntensity) 0.55 + 0.85 * clamp01(energy) else 1.0
+    val beatPeriodSec = if (bpm > 20.0) 60.0 / bpm else 0.5
+    for (fx in timeline.effects) {
+        if (!fx.enabled || timeSec < fx.startSec || timeSec >= fx.endSec) continue
+        val v = clamp01(fx.intensity * sectionScale)
+        values[fx.kind] = max(values[fx.kind] ?: 0.0, v)
+        val env = if (frame != null) beatEnvelope(frame.beatPhase, beatPeriodSec, fx.beatDecay) else 0.0
+        beat[fx.kind] = max(beat[fx.kind] ?: 0.0, env)
+    }
+    return ResolvedTimelineFx(values, beat)
+}
+
+/** Shader-ready vec4 groups for the canonical timeline uniforms. */
+data class TimelineUniforms(
+    val fxA: FloatArray,
+    val fxB: FloatArray,
+    val fxC: FloatArray,
+    val fxD: FloatArray,
+    val grades: FloatArray,
+    val fxBeat: FloatArray,
+    val fxBeatB: FloatArray,
+)
+
+fun ResolvedTimelineFx.toUniforms(): TimelineUniforms {
+    fun v(kind: TimelineEffectKind): Float = (values[kind] ?: 0.0).toFloat()
+    fun b(kind: TimelineEffectKind): Float = (beat[kind] ?: 0.0).toFloat()
+    return TimelineUniforms(
+        fxA = floatArrayOf(v(TimelineEffectKind.liquidMirror), v(TimelineEffectKind.drizzle), v(TimelineEffectKind.bubbles), v(TimelineEffectKind.beatPulse)),
+        fxB = floatArrayOf(v(TimelineEffectKind.shake), v(TimelineEffectKind.glitch), v(TimelineEffectKind.filmGrain), v(TimelineEffectKind.vignette)),
+        fxC = floatArrayOf(v(TimelineEffectKind.lightLeak), v(TimelineEffectKind.sparkles), v(TimelineEffectKind.kaleidoscope), v(TimelineEffectKind.neonGlow)),
+        fxD = floatArrayOf(v(TimelineEffectKind.splatBurst), v(TimelineEffectKind.blur), v(TimelineEffectKind.sharpen), 0f),
+        grades = floatArrayOf(v(TimelineEffectKind.gradeWarm), v(TimelineEffectKind.gradeCold), v(TimelineEffectKind.gradeNoir), v(TimelineEffectKind.gradeVivid)),
+        fxBeat = floatArrayOf(b(TimelineEffectKind.liquidMirror), b(TimelineEffectKind.drizzle), b(TimelineEffectKind.bubbles), b(TimelineEffectKind.beatPulse)),
+        fxBeatB = floatArrayOf(b(TimelineEffectKind.shake), b(TimelineEffectKind.glitch), b(TimelineEffectKind.splatBurst), b(TimelineEffectKind.sparkles)),
+    )
+}
+
+// ---- Song sections ----
+
+data class SongSection(val label: String, val startSec: Double, val endSec: Double, val energy: Double)
+
+/** Split the song into up to 8 short sections and label each one by its mean energy. */
+fun detectSections(frames: List<AudioFeatureFrame>, fps: Int, durationSec: Double): List<SongSection> {
+    if (frames.isEmpty() || durationSec <= 0.0) return emptyList()
+    val count = max(1, min(8, kotlin.math.ceil(durationSec / 4.0).toInt()))
+    val seg = durationSec / count
+    return (0 until count).map { i ->
+        val start = i * seg
+        val end = if (i == count - 1) durationSec else (i + 1) * seg
+        val energy = sectionEnergyAt(frames, fps, (start + end) / 2.0)
+        val label = when {
+            energy < 0.34 -> "CALM"
+            energy < 0.67 -> "BUILD"
+            else -> "PEAK"
+        }
+        SongSection("$label ${i + 1}", start, end, energy)
+    }
+}
+
+/** Lay clips across the song sections; one clip per section when they fit, otherwise an even split. */
+fun arrangeClipsToSections(clips: List<TimelineClip>, sections: List<SongSection>, durationSec: Double): List<TimelineClip> {
+    if (clips.isEmpty() || sections.isEmpty()) return clips
+    val sorted = clips.sortedWith(compareBy<TimelineClip> { it.layer }.thenBy { it.startSec })
+    val n = sorted.size
+    return if (n <= sections.size) {
+        sorted.mapIndexed { i, clip ->
+            val s = sections[i]
+            clip.copy(startSec = s.startSec, endSec = max(s.startSec + 0.1, s.endSec), layer = i)
+        }
+    } else {
+        sorted.mapIndexed { i, clip ->
+            val start = durationSec * i / n
+            val end = durationSec * (i + 1) / n
+            clip.copy(startSec = start, endSec = max(start + 0.1, end), layer = i)
+        }
+    }
+}
+
+fun bringClipToFront(clips: List<TimelineClip>, clipId: String): List<TimelineClip> {
+    val sorted = clips.sortedBy { it.layer }
+    val picked = sorted.firstOrNull { it.id == clipId } ?: return clips
+    val rest = sorted.filter { it.id != clipId }
+    return (rest + picked).mapIndexed { i, c -> c.copy(layer = i) }
+}
+
+fun sendClipToBack(clips: List<TimelineClip>, clipId: String): List<TimelineClip> {
+    val sorted = clips.sortedBy { it.layer }
+    val picked = sorted.firstOrNull { it.id == clipId } ?: return clips
+    val rest = sorted.filter { it.id != clipId }
+    return (listOf(picked) + rest).mapIndexed { i, c -> c.copy(layer = i) }
+}
+
+/** Trim the start edge; video clips advance their source offset so the visible moment stays the same. */
+fun trimClipStart(clip: TimelineClip, timeSec: Double): TimelineClip {
+    val start = max(0.0, min(clip.endSec - 0.1, timeSec))
+    val delta = start - clip.startSec
+    val sourceStart = if (clip.isVideo) max(0.0, (clip.sourceStartSec ?: 0.0) + delta) else clip.sourceStartSec
+    return clip.copy(startSec = start, sourceStartSec = sourceStart)
+}
+
+fun activeOverlaysAt(overlays: List<TimelineOverlay>, timeSec: Double): List<TimelineOverlay> =
+    overlays.filter { timeSec >= it.startSec && timeSec < it.endSec }
+
+fun exportDurationSec(lengthMode: TimelineLengthMode, durationSec: Double): Double =
+    if (lengthMode == TimelineLengthMode.whole) durationSec
+    else min(durationSec, when (lengthMode) { TimelineLengthMode.s15 -> 15.0; TimelineLengthMode.s30 -> 30.0; TimelineLengthMode.s60 -> 60.0; TimelineLengthMode.whole -> durationSec })
 
 // ---- Validation ----
 
-fun validateTimeline(timeline: Timeline): ValidationResult {
+fun validateTimeline(timeline: TimelineState?, durationSec: Double): List<String> {
     val errors = ArrayList<String>()
-    if (timeline.durationSec < 0.0 || !timeline.durationSec.isFinite()) {
-        errors.add("durationSec must be finite and non-negative")
-    }
-    if (timeline.clips.map { it.clipId }.toSet().size != timeline.clips.size) {
-        errors.add("clipId values must be unique")
+    if (timeline == null) return errors
+    fun checkWindow(label: String, start: Double, end: Double) {
+        if (!start.isFinite() || !end.isFinite() || start < 0.0 || end <= start || end > durationSec + 0.5) {
+            errors.add("$label needs 0 <= startSec < endSec <= duration")
+        }
     }
     for (clip in timeline.clips) {
-        if (clip.startSec < 0.0 || !clip.startSec.isFinite()) errors.add("clip ${clip.clipId}: startSec must be finite and non-negative")
-        if (clip.durationSec <= 0.0 || !clip.durationSec.isFinite()) errors.add("clip ${clip.clipId}: durationSec must be positive")
-        if (clip.transitionDurationSec < 0.0) errors.add("clip ${clip.clipId}: transitionDurationSec must be non-negative")
+        if (clip.id.isEmpty() || clip.assetRef.isEmpty()) errors.add("clip ${clip.id}: bad assetRef")
+        checkWindow("clip ${clip.id}", clip.startSec, clip.endSec)
     }
-    if (timeline.effects.map { it.effectId }.toSet().size != timeline.effects.size) {
-        errors.add("effectId values must be unique")
+    for (fx in timeline.effects) {
+        if (fx.intensity < 0.0 || fx.intensity > 1.0) errors.add("effect ${fx.id}: intensity must be 0..1")
+        checkWindow("effect ${fx.id}", fx.startSec, fx.endSec)
     }
-    for (effect in timeline.effects) {
-        if (effect.intensity < 0.0 || effect.intensity > 1.0) errors.add("effect ${effect.effectId}: intensity must be 0..1")
-        if (effect.beatSensitivity < 0.0 || effect.beatSensitivity > 1.0) errors.add("effect ${effect.effectId}: beatSensitivity must be 0..1")
-        if (effect.beatDecay < 0.0 || !effect.beatDecay.isFinite()) errors.add("effect ${effect.effectId}: beatDecay must be finite and non-negative")
-    }
-    val sortedBeats = timeline.beatMarkers.sortedBy { it.timeSec }
-    if (sortedBeats != timeline.beatMarkers) errors.add("beatMarkers must be sorted by timeSec")
-    for (beat in timeline.beatMarkers) {
-        if (beat.timeSec < 0.0 || !beat.timeSec.isFinite()) errors.add("beatMarker timeSec must be finite and non-negative")
-        if (beat.strength < 0.0 || beat.strength > 1.0) errors.add("beatMarker strength must be 0..1")
-    }
-    for (section in timeline.sections) {
-        if (section.endSec <= section.startSec) errors.add("section ${section.label}: endSec must be after startSec")
-        if (section.energy < 0.0 || section.energy > 1.0) errors.add("section ${section.label}: energy must be 0..1")
-    }
-    return ValidationResult(errors.isEmpty(), errors)
+    for (o in timeline.overlays) checkWindow("overlay ${o.id}", o.startSec, o.endSec)
+    return errors
 }

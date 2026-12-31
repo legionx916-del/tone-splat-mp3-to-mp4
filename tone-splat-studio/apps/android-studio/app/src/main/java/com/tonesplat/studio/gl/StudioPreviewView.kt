@@ -24,6 +24,10 @@ data class PreviewState(
     val camera: Bitmap?,
     val lyrics: Bitmap?,
     val resetEpoch: Long,
+    val overlay: Bitmap? = null,
+    val clipBitmaps: Map<String, Bitmap> = emptyMap(),
+    val bpm: Double = 120.0,
+    val energy: Double = 0.5,
 )
 
 class PreviewHolder {
@@ -101,7 +105,10 @@ class StudioPreviewView @JvmOverloads constructor(
                     r.resetFeedback()
                     lastResetEpoch = st.resetEpoch
                 }
-                r.drawFrame(st.project, st.frame, st.camera, st.lyrics, exported = false, blitToDefault = true)
+                r.drawFrame(
+                    st.project, st.frame, st.camera, st.lyrics, exported = false, blitToDefault = true,
+                    overlayBitmap = st.overlay, clipBitmaps = st.clipBitmaps, bpm = st.bpm, energy = st.energy,
+                )
             } catch (e: Exception) {
                 failed = true
                 holder.onError?.invoke("Preview renderer failed: ${e.message}")

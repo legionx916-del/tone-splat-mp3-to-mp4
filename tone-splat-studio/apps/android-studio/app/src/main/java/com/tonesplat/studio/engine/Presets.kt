@@ -176,6 +176,7 @@ fun createStudioProject(input: NewProjectInput): StudioProject {
         presets = presets,
         activePresetId = presets.first().id,
         exportSettings = ExportSettings(width = input.resolution.width, height = input.resolution.height),
+        timeline = defaultTimeline(input.frameCount.toDouble() / input.fps),
         createdAt = now,
         updatedAt = now,
     )

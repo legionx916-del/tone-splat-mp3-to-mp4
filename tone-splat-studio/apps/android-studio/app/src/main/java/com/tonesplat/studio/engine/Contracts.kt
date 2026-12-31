@@ -161,6 +161,8 @@ data class StudioProject(
     val presets: List<StudioPreset>,
     val activePresetId: String,
     val exportSettings: ExportSettings,
+    /** Shared song timeline (clips, stacked beat effects, overlays, beats). Null in older bundles. */
+    val timeline: TimelineState? = null,
     val createdAt: String,
     val updatedAt: String,
 )

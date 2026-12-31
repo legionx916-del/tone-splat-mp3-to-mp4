@@ -13,13 +13,18 @@ import com.tonesplat.studio.engine.EffectKind
 import com.tonesplat.studio.engine.ResolvedModulation
 import com.tonesplat.studio.engine.StudioProject
 import com.tonesplat.studio.engine.TimestampAudit
+import com.tonesplat.studio.engine.activeClipsAt
 import com.tonesplat.studio.engine.auditFrameTimestamps
+import com.tonesplat.studio.engine.ensureTimeline
+import com.tonesplat.studio.engine.exportDurationSec
 import com.tonesplat.studio.engine.number
+import com.tonesplat.studio.engine.sectionEnergyAt
 import com.tonesplat.studio.engine.ptsUs
 import com.tonesplat.studio.engine.resolveLayerModulation
 import com.tonesplat.studio.gl.EglCore
 import com.tonesplat.studio.gl.LyricOverlay
 import com.tonesplat.studio.gl.StudioRenderer
+import com.tonesplat.studio.gl.TimelineOverlayRenderer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -215,6 +220,8 @@ object VideoExporter {
         pinMask: Bitmap,
         cameraSnapshot: Bitmap?,
         outputFile: File,
+        clipBitmaps: Map<String, Bitmap> = emptyMap(),
+        videoSources: Map<String, VideoClipSource> = emptyMap(),
         onProgress: (ExportProgress) -> Unit,
     ): ExportResult = withContext(Dispatchers.Default) {
         val startedAt = System.currentTimeMillis()
@@ -225,7 +232,8 @@ object VideoExporter {
             throw ExportException(ExportStage.ENCODER_INIT, "H.264 needs even export dimensions; got ${width}x${height}.")
         }
         if (project.frameCount <= 0) throw ExportException(ExportStage.ENCODER_INIT, "Project has no frames to export.")
-        val total = project.frameCount
+        val timeline = ensureTimeline(project.timeline, project.durationSec)
+        val total = minOf(project.frameCount, maxOf(1, (exportDurationSec(timeline.lengthMode, project.durationSec) * fps).roundToInt()))
         val submitted = ArrayList<Long>(total)
         var stage = "Decoding full audio to PCM"
         fun progress(stage: String, frame: Int) {
@@ -273,6 +281,7 @@ object VideoExporter {
         var eglSurface: android.opengl.EGLSurface? = null
         var renderer: StudioRenderer? = null
         var overlay: LyricOverlay? = null
+        var timelineOverlay: TimelineOverlayRenderer? = null
         var muxer: MediaMuxer? = null
         var muxerStarted = false
         var videoTrack = -1
@@ -301,6 +310,7 @@ object VideoExporter {
                 val r = StudioRenderer(width, height, sourceBitmap, heightMap, normalMap, pinMask, vert, frag)
                 renderer = r
                 overlay = LyricOverlay()
+                timelineOverlay = TimelineOverlayRenderer()
                 r.resetFeedback()
                 core
             } catch (e: Exception) {
@@ -363,8 +373,24 @@ object VideoExporter {
                         height = height,
                     )
                 } else null
+                val timelineBmp = timelineOverlay!!.render(timeline.overlays, frame.timeSec, width, height)
+                val pair = activeClipsAt(timeline.clips, frame.timeSec)
+                val frameClips = HashMap<String, Bitmap>()
+                for (clip in listOfNotNull(pair.current, pair.next)) {
+                    val bmp = clipBitmaps[clip.assetRef] ?: if (clip.isVideo) {
+                        videoSources[clip.assetRef]?.frameAt(
+                            (clip.sourceStartSec ?: 0.0) + (frame.timeSec - clip.startSec),
+                            maxOf(width, height).coerceAtMost(1280),
+                        )
+                    } else null
+                    if (bmp != null) frameClips[clip.assetRef] = bmp
+                }
                 try {
-                    renderer!!.drawFrame(project, frame, cameraSnapshot, lyricsBmp, exported = true, blitToDefault = true)
+                    renderer!!.drawFrame(
+                        project, frame, cameraSnapshot, lyricsBmp, exported = true, blitToDefault = true,
+                        overlayBitmap = timelineBmp, clipBitmaps = frameClips, bpm = analysis.bpm,
+                        energy = sectionEnergyAt(frames, fps, frame.timeSec),
+                    )
                 } catch (e: Exception) {
                     throw ExportException(ExportStage.RENDER, "GPU render failed at frame $frameIndex: ${e.message}", e)
                 }
@@ -406,6 +432,8 @@ object VideoExporter {
             renderer = null
             try { overlay?.release() } catch (_: Exception) {}
             overlay = null
+            try { timelineOverlay?.release() } catch (_: Exception) {}
+            timelineOverlay = null
             try { gl.makeNothingCurrent(); gl.releaseSurface(eglSurface!!); gl.release() } catch (_: Exception) {}
             eglSurface = null; egl = null
             try { inputSurface?.release() } catch (_: Exception) {}
@@ -456,6 +484,7 @@ object VideoExporter {
         } finally {
             try { renderer?.release() } catch (_: Exception) {}
             try { overlay?.release() } catch (_: Exception) {}
+            try { timelineOverlay?.release() } catch (_: Exception) {}
             try {
                 egl?.let { gl ->
                     gl.makeNothingCurrent()

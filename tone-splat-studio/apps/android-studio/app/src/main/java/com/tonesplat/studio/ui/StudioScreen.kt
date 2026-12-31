@@ -39,7 +39,9 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -49,21 +51,25 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -86,7 +92,17 @@ import com.tonesplat.studio.engine.BlendMode
 import com.tonesplat.studio.engine.EffectKind
 import com.tonesplat.studio.engine.LayerDefinition
 import com.tonesplat.studio.engine.PinMaskId
+import com.tonesplat.studio.engine.SongSection
 import com.tonesplat.studio.engine.StudioProject
+import com.tonesplat.studio.engine.TimelineClip
+import com.tonesplat.studio.engine.TimelineLengthMode
+import com.tonesplat.studio.engine.TimelineState
+import com.tonesplat.studio.engine.TransitionKind
+import com.tonesplat.studio.engine.ensureTimeline
+import com.tonesplat.studio.engine.moveClip
+import com.tonesplat.studio.engine.snapToBeat
+import com.tonesplat.studio.engine.trimClip
+import com.tonesplat.studio.engine.trimClipStart
 import com.tonesplat.studio.engine.intNumber
 import com.tonesplat.studio.engine.jsonParams
 import com.tonesplat.studio.engine.number
@@ -94,8 +110,10 @@ import com.tonesplat.studio.engine.text
 import com.tonesplat.studio.gl.StudioPreviewView
 import com.tonesplat.studio.lyrics.ModelKind
 import java.io.File
+import android.graphics.Paint as AndroidPaint
+import android.graphics.Typeface as AndroidTypeface
 
-private val TABS = listOf("Media" to "01", "Presets" to "02", "Layers" to "03", "Lyrics" to "04", "Export" to "05")
+private val TABS = listOf("Create" to "01", "Style" to "02", "Lyrics" to "03", "Export" to "04")
 
 @Composable
 fun StudioApp(vm: StudioViewModel = viewModel()) {
@@ -103,11 +121,14 @@ fun StudioApp(vm: StudioViewModel = viewModel()) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var selectedTab by rememberSaveable { mutableStateOf(0) }
+    var showGuide by rememberSaveable { mutableStateOf(false) }
     var previewRef by remember { mutableStateOf<StudioPreviewView?>(null) }
 
     val pickAudio = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri -> uri?.let(vm::importAudio) }
     val pickArtwork = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri -> uri?.let(vm::importArtwork) }
     val pickLyrics = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri -> uri?.let(vm::importLyrics) }
+    val pickClip = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri -> uri?.let(vm::addClipImage) }
+    val pickClipVideo = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri -> uri?.let(vm::addClipVideo) }
     val openBundle = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let(vm::openBundle) }
     val createBundle = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri -> uri?.let(vm::saveBundle) }
     val createLrc = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri -> uri?.let { vm.exportLyricsText(it, false) } }
@@ -153,6 +174,7 @@ fun StudioApp(vm: StudioViewModel = viewModel()) {
                 canSave = ui.project != null,
                 onOpen = { openBundle.launch(arrayOf("*/*")) },
                 onSave = { createBundle.launch("tonesplat-project.tsplat") },
+                onHelp = { showGuide = true },
             )
 
             if (ui.busyMessage != null) Banner(ui.busyMessage!!, Cyan, loading = true)
@@ -160,6 +182,21 @@ fun StudioApp(vm: StudioViewModel = viewModel()) {
             if (ui.notice != null) Banner(ui.notice!!, Lime, onDismiss = vm::dismissNotice)
 
             val project = ui.project
+            if (showGuide) {
+                GuideSheet(
+                    vm = vm, ui = ui, project = project,
+                    onDismiss = { showGuide = false },
+                    onPickAudio = { showGuide = false; pickAudio.launch("audio/*") },
+                    onPickArtwork = { showGuide = false; pickArtwork.launch("image/*") },
+                    onPickPhoto = { showGuide = false; pickClip.launch("image/*") },
+                    onPickVideo = { showGuide = false; pickClipVideo.launch("video/*") },
+                    onSaveBundle = { showGuide = false; createBundle.launch("tonesplat-project.tsplat") },
+                    onOpenBundle = { showGuide = false; openBundle.launch(arrayOf("*/*")) },
+                    onRequestCamera = { showGuide = false; requestCamera() },
+                    onImportAsr = { showGuide = false; importAsr.launch(null) },
+                    onImportAligner = { showGuide = false; importAligner.launch(null) },
+                )
+            }
             if (project == null) {
                 Onboarding(ui, onPickAudio = { pickAudio.launch("audio/*") }, onPickArtwork = { pickArtwork.launch("image/*") })
             } else {
@@ -180,12 +217,10 @@ fun StudioApp(vm: StudioViewModel = viewModel()) {
                 ) {
                     Column(Modifier.padding(horizontal = 16.dp, vertical = 18.dp)) {
                         when (selectedTab) {
-                            0 -> MediaTab(vm, ui, project, pickAudio = { pickAudio.launch("audio/*") }, pickArtwork = { pickArtwork.launch("image/*") },
-                                onSaveBundle = { createBundle.launch("tonesplat-project.tsplat") }, onOpenBundle = { openBundle.launch(arrayOf("*/*")) },
-                                onRequestCamera = ::requestCamera, onImportAsr = { importAsr.launch(null) }, onImportAligner = { importAligner.launch(null) })
-                            1 -> PresetsTab(vm, project)
-                            2 -> LayersTab(vm, project)
-                            3 -> LyricsTab(vm, ui, project, onPickLyrics = { pickLyrics.launch("*/*") }, onExportLrc = { createLrc.launch("tonesplat-lyrics.lrc") }, onExportJson = { createJson.launch("tonesplat-lyrics.json") })
+                            0 -> CreateTab(vm, ui, project,
+                                onPickPhoto = { pickClip.launch("image/*") }, onPickVideo = { pickClipVideo.launch("video/*") })
+                            1 -> StyleTab(vm, project)
+                            2 -> LyricsTab(vm, ui, project, onPickLyrics = { pickLyrics.launch("*/*") }, onExportLrc = { createLrc.launch("tonesplat-lyrics.lrc") }, onExportJson = { createJson.launch("tonesplat-lyrics.json") })
                             else -> ExportTab(vm, ui, project, context)
                         }
                     }
@@ -209,13 +244,16 @@ private fun BrandMark(size: Int = 38) {
 }
 
 @Composable
-private fun TopBar(title: String, canSave: Boolean, onOpen: () -> Unit, onSave: () -> Unit) {
+private fun TopBar(title: String, canSave: Boolean, onOpen: () -> Unit, onSave: () -> Unit, onHelp: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         BrandMark()
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Text("TONE-SPLAT", style = MaterialTheme.typography.labelLarge, letterSpacing = 2.2.sp, color = Cream)
             Text("MP3 → MP4 STUDIO  ·  ${title.take(26)}", style = MaterialTheme.typography.labelSmall, color = Coral, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        TextButton(onClick = onHelp, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(36.dp)) {
+            Text("HELP", style = MaterialTheme.typography.labelMedium, color = Coral)
         }
         TextButton(onClick = onOpen) { Text("OPEN", style = MaterialTheme.typography.labelMedium, color = Cream.copy(alpha = 0.8f)) }
         Spacer(Modifier.width(2.dp))
@@ -520,7 +558,257 @@ private fun ActionButton(text: String, onClick: () -> Unit, primary: Boolean = f
     }
 }
 
-// ---------------- Tab 1: Media ----------------
+// ---------------- Tab 1: Create ----------------
+
+@Composable
+private fun CreateTab(
+    vm: StudioViewModel, ui: StudioUiState, project: StudioProject,
+    onPickPhoto: () -> Unit, onPickVideo: () -> Unit,
+) {
+    val timeline = ensureTimeline(project.timeline, project.durationSec)
+    val duration = project.frameCount.toDouble() / project.fps
+    var selectedClipId by rememberSaveable { mutableStateOf<String?>(null) }
+    var overlayText by rememberSaveable { mutableStateOf("") }
+    val selected = timeline.clips.firstOrNull { it.id == selectedClipId }
+
+    SectionHead("01 / CREATE", "Make your music video", "Add a song and a picture in the Help drawer. Then add video or photo clips here. Drag a clip to move it and drag its edges to trim it.")
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ActionButton("Add video", onPickVideo, primary = true, enabled = !ui.export.running, modifier = Modifier.weight(1f))
+        ActionButton("Add photo", onPickPhoto, enabled = !ui.export.running, modifier = Modifier.weight(1f))
+    }
+    Spacer(Modifier.height(10.dp))
+    ClipTimeline(
+        project = project, timeline = timeline, sections = ui.sections, currentFrame = ui.currentFrame,
+        selectedClipId = selectedClipId,
+        onSelect = { selectedClipId = it },
+        onSeek = { sec -> vm.seekToFrame((sec * project.fps).toInt().coerceIn(0, project.frameCount - 1)) },
+        onClipChange = { clip -> vm.updateClip(clip.id) { clip } },
+    )
+    Spacer(Modifier.height(6.dp))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Pill("Find beats", false, enabled = !ui.export.running) { vm.detectTimelineBeats() }
+        Pill("Fit to beats", false, enabled = timeline.clips.isNotEmpty() && !ui.export.running) { vm.arrangeTimelineToBeats() }
+        Pill("Fit to sections", false, enabled = timeline.clips.isNotEmpty() && ui.sections.isNotEmpty() && !ui.export.running) { vm.arrangeTimelineToSections() }
+        Pill(if (timeline.snapToBeats) "Snap: on" else "Snap: off", timeline.snapToBeats, enabled = !ui.export.running) { vm.updateTimeline { t, _ -> t.copy(snapToBeats = !t.snapToBeats) } }
+    }
+    if (selected != null) {
+        Spacer(Modifier.height(10.dp))
+        Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp), color = Color(0xFF1B1725), border = BorderStroke(1.dp, Coral.copy(alpha = 0.45f))) {
+            Column(Modifier.padding(12.dp)) {
+                Text(selected.name, style = MaterialTheme.typography.titleSmall, color = Cream, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("${if (selected.isVideo) "VIDEO" else "PHOTO"}  ·  ${formatTime(selected.startSec)} – ${formatTime(selected.endSec)}  ·  layer ${selected.layer + 1}", style = MaterialTheme.typography.labelSmall, color = Muted)
+                LabeledSlider("Zoom (resize picture)", selected.scale.toFloat(), 0.5f..2f, "${"%.2f".format(selected.scale)}×") { v ->
+                    vm.updateClip(selected.id) { it.copy(scale = v.toDouble()) }
+                }
+                LabeledSlider("Opacity", selected.opacity.toFloat(), 0.1f..1f, "${"%.0f".format(selected.opacity * 100)}%") { v ->
+                    vm.updateClip(selected.id) { it.copy(opacity = v.toDouble()) }
+                }
+                LabeledSlider("Fade in", selected.transitionSec.toFloat(), 0f..2f, "${"%.1f".format(selected.transitionSec)} s") { v ->
+                    vm.updateClip(selected.id) {
+                        val tr = if (v <= 0.01f) TransitionKind.cut else if (it.transition == TransitionKind.cut) TransitionKind.fade else it.transition
+                        it.copy(transitionSec = v.toDouble(), transition = tr)
+                    }
+                }
+                Selector("Enter effect", listOf("fade" to "Fade", "cut" to "Cut", "slide" to "Slide", "zoom" to "Zoom", "splatWipe" to "Splat"), selected.transition.name) { v ->
+                    vm.updateClip(selected.id) { it.copy(transition = TransitionKind.valueOf(v), transitionSec = if (v == "cut") 0.0 else maxOf(it.transitionSec, 0.4)) }
+                }
+                Spacer(Modifier.height(4.dp))
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Pill("Bring to front", false, enabled = !ui.export.running) { vm.bringClipToFront(selected.id) }
+                    Pill("Send to back", false, enabled = !ui.export.running) { vm.sendClipToBack(selected.id) }
+                    Pill("Move to start", false, enabled = !ui.export.running) { vm.moveClipToStart(selected.id) }
+                    Pill("Move to end", false, enabled = !ui.export.running) { vm.moveClipToEnd(selected.id) }
+                    Pill("Split here", false, enabled = !ui.export.running) { vm.splitClipAtPlayhead(selected.id) }
+                    Pill("Delete", false, enabled = !ui.export.running) { vm.removeTimelineClip(selected.id); selectedClipId = null }
+                }
+            }
+        }
+    } else if (timeline.clips.isNotEmpty()) {
+        Spacer(Modifier.height(6.dp))
+        Text("Tap a clip block on the timeline to edit it. Tap the song bar to move the playhead.", style = MaterialTheme.typography.bodySmall, color = Faint)
+    } else {
+        Spacer(Modifier.height(6.dp))
+        Text("No clips yet. Your artwork and music effects carry the whole song until you add one.", style = MaterialTheme.typography.bodySmall, color = Faint)
+    }
+
+    Spacer(Modifier.height(14.dp)); HorizontalDivider(color = Hairline); Spacer(Modifier.height(12.dp))
+    Text("TEXT & STICKERS", style = MaterialTheme.typography.labelSmall, color = Muted)
+    Spacer(Modifier.height(6.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(value = overlayText, onValueChange = { overlayText = it.take(60) }, singleLine = true, placeholder = { Text("Words on screen…", color = Faint) },
+            modifier = Modifier.weight(1f), shape = RoundedCornerShape(13.dp), textStyle = MaterialTheme.typography.bodyMedium)
+        Spacer(Modifier.width(8.dp))
+        ActionButton("Add text", { vm.addTimelineOverlay(com.tonesplat.studio.engine.OverlayKind.text, overlayText); overlayText = "" }, primary = true, enabled = overlayText.isNotBlank() && !ui.export.running)
+    }
+    Spacer(Modifier.height(6.dp))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf(
+            com.tonesplat.studio.engine.OverlayKind.star to "Star",
+            com.tonesplat.studio.engine.OverlayKind.bolt to "Bolt",
+            com.tonesplat.studio.engine.OverlayKind.splat to "Splat",
+            com.tonesplat.studio.engine.OverlayKind.ring to "Ring",
+        ).forEach { (kind, label) ->
+            Pill("+ $label", false, enabled = !ui.export.running) { vm.addTimelineOverlay(kind) }
+        }
+    }
+    if (timeline.overlays.isNotEmpty()) {
+        Spacer(Modifier.height(6.dp))
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            timeline.overlays.forEach { o ->
+                val label = if (o.kind == com.tonesplat.studio.engine.OverlayKind.text) "\"${o.text.take(14)}\" ×" else "${o.kind.name} ×"
+                Pill(label, false, enabled = !ui.export.running) { vm.removeTimelineOverlay(o.id) }
+            }
+        }
+    }
+
+    Spacer(Modifier.height(14.dp)); HorizontalDivider(color = Hairline); Spacer(Modifier.height(12.dp))
+    Text("EXPORT SHAPE & LENGTH", style = MaterialTheme.typography.labelSmall, color = Muted)
+    Selector("Shape", com.tonesplat.studio.engine.TIMELINE_EXPORT_PRESETS.map { it.id to it.label }, timeline.exportPresetId) { id -> vm.setTimelineExportPreset(id) }
+    Selector(
+        "Length",
+        listOf(
+            TimelineLengthMode.s15.name to "15 seconds",
+            TimelineLengthMode.s30.name to "30 seconds",
+            TimelineLengthMode.s60.name to "60 seconds",
+            TimelineLengthMode.whole.name to "Whole song",
+        ),
+        timeline.lengthMode.name,
+    ) { v -> vm.setTimelineLengthMode(TimelineLengthMode.valueOf(v)) }
+    Spacer(Modifier.height(4.dp))
+    Text(
+        "The whole song is ${"%.1f".format(duration)} s with ${ui.sections.size} sections. A shorter length trims the exported MP4 only. Render on the Export tab.",
+        style = MaterialTheme.typography.bodySmall, color = Faint,
+    )
+}
+
+@Composable
+private fun ClipTimeline(
+    project: StudioProject,
+    timeline: TimelineState,
+    sections: List<SongSection>,
+    currentFrame: Int,
+    selectedClipId: String?,
+    onSelect: (String?) -> Unit,
+    onSeek: (Double) -> Unit,
+    onClipChange: (TimelineClip) -> Unit,
+) {
+    val duration = (project.frameCount.toDouble() / project.fps).coerceAtLeast(0.1)
+    val playhead = (currentFrame.toDouble() / project.fps).coerceIn(0.0, duration)
+    val latestTimeline by rememberUpdatedState(timeline)
+    val latestDuration by rememberUpdatedState(duration)
+    val latestOnClipChange by rememberUpdatedState(onClipChange)
+    val latestOnSeek by rememberUpdatedState(onSeek)
+    val latestOnSelect by rememberUpdatedState(onSelect)
+    val labelPaint = remember {
+        AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.WHITE
+            textSize = 26f
+            typeface = AndroidTypeface.create(AndroidTypeface.SANS_SERIF, AndroidTypeface.BOLD)
+        }
+    }
+    val stripShape = RoundedCornerShape(16.dp)
+    Column(Modifier.fillMaxWidth()) {
+        Box(
+            Modifier.fillMaxWidth().height(112.dp).clip(stripShape).background(Color(0xFF0E0C14)).border(1.dp, Hairline, stripShape)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        val w = size.width.toFloat().coerceAtLeast(1f)
+                        val tl = latestTimeline
+                        val dur = latestDuration
+                        val x0 = down.position.x
+                        val edge = 24.dp.toPx()
+                        val sorted = tl.clips.sortedByDescending { it.layer }
+                        var hit: TimelineClip? = null
+                        var mode = 0 // 1 = move, 2 = trim start, 3 = trim end
+                        for (c in sorted) {
+                            val sx = (c.startSec / dur * w).toFloat()
+                            val ex = (c.endSec / dur * w).toFloat()
+                            if (kotlin.math.abs(x0 - sx) <= edge && x0 < ex) { hit = c; mode = 2; break }
+                            if (kotlin.math.abs(x0 - ex) <= edge && x0 > sx) { hit = c; mode = 3; break }
+                            if (x0 > sx && x0 < ex) { hit = c; mode = 1; break }
+                        }
+                        if (hit != null) latestOnSelect(hit.id) else latestOnSelect(null)
+                        if (hit == null) latestOnSeek((x0 / w * dur).toDouble().coerceIn(0.0, dur))
+                        var moved = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull() ?: break
+                            if (!change.pressed) break
+                            val dx = change.position.x - x0
+                            if (hit == null) {
+                                latestOnSeek((change.position.x / w * dur).toDouble().coerceIn(0.0, dur))
+                                change.consume()
+                            } else if (kotlin.math.abs(dx) > 3f || moved) {
+                                moved = true
+                                val delta = (dx / w * dur).toDouble()
+                                val orig = hit
+                                var next = when (mode) {
+                                    1 -> moveClip(orig, orig.startSec + delta, dur)
+                                    2 -> trimClipStart(orig, orig.startSec + delta)
+                                    else -> trimClip(orig, "end", orig.endSec + delta, dur)
+                                }
+                                if (tl.snapToBeats && tl.beats.isNotEmpty()) {
+                                    next = when (mode) {
+                                        1 -> {
+                                            val s = snapToBeat(next.startSec, tl.beats).coerceIn(0.0, (dur - (orig.endSec - orig.startSec)).coerceAtLeast(0.0))
+                                            next.copy(startSec = s, endSec = s + (orig.endSec - orig.startSec))
+                                        }
+                                        2 -> next.copy(startSec = snapToBeat(next.startSec, tl.beats).coerceIn(0.0, orig.endSec - 0.1))
+                                        else -> next.copy(endSec = snapToBeat(next.endSec, tl.beats).coerceIn(orig.startSec + 0.1, dur))
+                                    }
+                                }
+                                latestOnClipChange(next)
+                                change.consume()
+                            }
+                        }
+                    }
+                }
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                drawRoundRect(Color(0xFF191622), topLeft = Offset(0f, 0f), size = Size(w, h), cornerRadius = CornerRadius(14.dp.toPx()))
+                // Song sections along the bottom.
+                val bandTop = h * 0.76f
+                val bandColors = listOf(Color(0xFF6FA8FF), Color(0xFFB18BFF), Color(0xFFFF8A5B))
+                sections.forEach { s ->
+                    val sx0 = (s.startSec / duration * w).toFloat().coerceIn(0f, w)
+                    val sx1 = (s.endSec / duration * w).toFloat().coerceIn(0f, w)
+                    val idx = if (s.energy < 0.34) 0 else if (s.energy < 0.67) 1 else 2
+                    drawRect(bandColors[idx].copy(alpha = 0.24f), topLeft = Offset(sx0, bandTop), size = Size((sx1 - sx0).coerceAtLeast(1f), h - bandTop))
+                    drawRect(bandColors[idx].copy(alpha = 0.85f), topLeft = Offset(sx0, bandTop), size = Size(1.5f, h - bandTop))
+                }
+                timeline.beats.forEach { b ->
+                    val bx = (b.timeSec / duration * w).toFloat().coerceIn(0f, w)
+                    drawLine(Cream.copy(alpha = 0.16f), Offset(bx, h * 0.05f), Offset(bx, bandTop), strokeWidth = 1.2f)
+                }
+                timeline.clips.sortedBy { it.layer }.forEach { clip ->
+                    val cx0 = (clip.startSec / duration * w).toFloat().coerceIn(0f, w)
+                    val cx1 = (clip.endSec / duration * w).toFloat().coerceIn(0f, w)
+                    val top = h * 0.12f
+                    val bottom = h * 0.70f
+                    val rectW = (cx1 - cx0).coerceAtLeast(10f)
+                    val base = if (clip.isVideo) Color(0xFF3E7CFF) else Color(0xFFFF6A3D)
+                    val isSelected = clip.id == selectedClipId
+                    drawRoundRect(base.copy(alpha = if (isSelected) 0.92f else 0.62f), topLeft = Offset(cx0, top), size = Size(rectW, bottom - top), cornerRadius = CornerRadius(8.dp.toPx()))
+                    if (isSelected) drawRoundRect(Cream, topLeft = Offset(cx0, top), size = Size(rectW, bottom - top), cornerRadius = CornerRadius(8.dp.toPx()), style = Stroke(width = 2.dp.toPx()))
+                    val handleW = 5.dp.toPx()
+                    drawRoundRect(Cream.copy(alpha = if (isSelected) 0.95f else 0.6f), topLeft = Offset(cx0 + 2.dp.toPx(), top + 6.dp.toPx()), size = Size(handleW, (bottom - top) - 12.dp.toPx()), cornerRadius = CornerRadius(3.dp.toPx()))
+                    drawRoundRect(Cream.copy(alpha = if (isSelected) 0.95f else 0.6f), topLeft = Offset(cx1 - handleW - 2.dp.toPx(), top + 6.dp.toPx()), size = Size(handleW, (bottom - top) - 12.dp.toPx()), cornerRadius = CornerRadius(3.dp.toPx()))
+                    drawContext.canvas.nativeCanvas.drawText((if (clip.isVideo) "▶ " else "") + clip.name.take(16), cx0 + 10.dp.toPx(), top + 22.dp.toPx(), labelPaint)
+                }
+                val px = (playhead / duration * w).toFloat().coerceIn(0f, w)
+                drawLine(Coral, Offset(px, 0f), Offset(px, h), strokeWidth = 2.4.dp.toPx())
+                drawCircle(Cream, radius = 4.2.dp.toPx(), center = Offset(px, h * 0.06f))
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text("Drag a clip to move it  ·  drag its left or right edge to trim  ·  tap the song to move the playhead", style = MaterialTheme.typography.bodySmall, color = Faint)
+    }
+}
+
+// ---------------- Tab 1 old: Media ----------------
 
 @Composable
 private fun MediaTab(
@@ -591,12 +879,305 @@ private fun ModelCard(kicker: String, body: String, ready: Boolean, action: Stri
     }
 }
 
-// ---------------- Tab 2: Presets ----------------
+// ---------------- Tab 2: Timeline ----------------
+
+@Composable
+private fun TimelineTab(vm: StudioViewModel, ui: StudioUiState, project: StudioProject, onPickClip: () -> Unit) {
+    val timeline = com.tonesplat.studio.engine.ensureTimeline(project.timeline, project.durationSec)
+    val duration = project.frameCount.toDouble() / project.fps
+    SectionHead("02 / SONG", "Timeline & beat effects", "Stack beat effects, add text and stickers, and place photo clips on the song. Preview and export use the same shader graph, so the MP4 shows what you see.")
+    Text("${timeline.effects.count { it.enabled }} effects on  ·  ${timeline.beats.size} beats  ·  ${timeline.overlays.size} overlays  ·  ${timeline.clips.size} clips", style = MaterialTheme.typography.labelSmall, color = Faint)
+
+    Spacer(Modifier.height(16.dp)); HorizontalDivider(color = Hairline); Spacer(Modifier.height(14.dp))
+    Text("BEATS", style = MaterialTheme.typography.labelSmall, color = Muted)
+    Spacer(Modifier.height(8.dp))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ActionButton("Find beats", { vm.detectTimelineBeats() }, primary = true, enabled = !ui.export.running)
+        ActionButton("Add beat here", { vm.addTimelineBeatHere() }, enabled = !ui.export.running)
+        ActionButton("Arrange clips", { vm.arrangeTimelineToBeats() }, enabled = timeline.clips.isNotEmpty() && !ui.export.running)
+    }
+
+    Spacer(Modifier.height(16.dp)); HorizontalDivider(color = Hairline); Spacer(Modifier.height(14.dp))
+    Text("PHOTO CLIPS", style = MaterialTheme.typography.labelSmall, color = Muted)
+    Spacer(Modifier.height(8.dp))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ActionButton("Add photo at playhead", onPickClip, primary = true, enabled = !ui.export.running)
+    }
+    if (timeline.clips.isEmpty()) {
+        Spacer(Modifier.height(6.dp))
+        Text("No photo clips yet. The artwork and liquid mirror carry the song. Add a photo to lay it over a section.", style = MaterialTheme.typography.bodySmall, color = Faint)
+    } else {
+        timeline.clips.sortedBy { it.layer }.forEach { clip ->
+            Spacer(Modifier.height(6.dp))
+            Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = Color(0xFF1B1725), border = BorderStroke(1.dp, Hairline)) {
+                Row(Modifier.padding(horizontal = 11.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(clip.name, style = MaterialTheme.typography.titleSmall, color = Cream, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${formatTime(clip.startSec)} – ${formatTime(clip.endSec)} · ${clip.transition.name}", style = MaterialTheme.typography.labelSmall, color = Muted)
+                    }
+                    TextButton(onClick = { vm.removeTimelineClip(clip.id) }, enabled = !ui.export.running) { Text("REMOVE", style = MaterialTheme.typography.labelSmall, color = Coral) }
+                }
+            }
+        }
+    }
+    Spacer(Modifier.height(6.dp))
+    Text("Video clips are not imported here. The live camera and its export snapshot stay on the Media tab.", style = MaterialTheme.typography.bodySmall, color = Faint)
+
+    Spacer(Modifier.height(16.dp)); HorizontalDivider(color = Hairline); Spacer(Modifier.height(14.dp))
+    Text("STACKABLE EFFECTS — TAP TO ADD", style = MaterialTheme.typography.labelSmall, color = Muted)
+    Spacer(Modifier.height(8.dp))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        com.tonesplat.studio.engine.EFFECT_LIBRARY.forEach { entry ->
+            Pill("+ ${entry.label}", false, enabled = !ui.export.running) { vm.addTimelineEffect(entry.kind) }
+        }
+    }
+    timeline.effects.forEach { fx ->
+        val entry = com.tonesplat.studio.engine.EFFECT_LIBRARY.firstOrNull { it.kind == fx.kind }
+        Spacer(Modifier.height(8.dp))
+        Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp), color = Color(0xFF1B1725), border = BorderStroke(1.dp, if (fx.enabled) Hairline else Hairline.copy(alpha = 0.45f))) {
+            Column(Modifier.padding(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(entry?.label ?: fx.kind.name, style = MaterialTheme.typography.titleSmall, color = if (fx.enabled) Cream else Faint)
+                        Text(entry?.hint ?: "", style = MaterialTheme.typography.bodySmall, color = Faint)
+                    }
+                    Switch(checked = fx.enabled, onCheckedChange = { checked -> vm.toggleTimelineEffect(fx.id, checked) },
+                        colors = SwitchDefaults.colors(checkedThumbColor = Color(0xFF1A0A05), checkedTrackColor = Coral, uncheckedThumbColor = Muted, uncheckedTrackColor = Hairline))
+                }
+                LabeledSlider("Intensity", fx.intensity.toFloat(), 0f..1f, "${"%.0f".format(fx.intensity * 100)}%") { v ->
+                    vm.updateTimelineEffect(fx.id) { it.copy(intensity = v.toDouble()) }
+                }
+                LabeledSlider("Beat decay", fx.beatDecay.toFloat(), 0.5f..18f, "%.1f".format(fx.beatDecay)) { v ->
+                    vm.updateTimelineEffect(fx.id) { it.copy(beatDecay = v.toDouble()) }
+                }
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Pill("From here", false, enabled = !ui.export.running) { vm.spanTimelineEffect(fx.id, fromHere = true) }
+                    Pill("Whole song", false, enabled = !ui.export.running) { vm.spanTimelineEffect(fx.id, fromHere = false) }
+                    Pill("Remove", false, enabled = !ui.export.running) { vm.removeTimelineEffect(fx.id) }
+                }
+            }
+        }
+    }
+
+    Spacer(Modifier.height(16.dp)); HorizontalDivider(color = Hairline); Spacer(Modifier.height(14.dp))
+    Text("TEXT & STICKERS", style = MaterialTheme.typography.labelSmall, color = Muted)
+    Spacer(Modifier.height(8.dp))
+    var overlayText by rememberSaveable { mutableStateOf("") }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(value = overlayText, onValueChange = { overlayText = it.take(60) }, singleLine = true, placeholder = { Text("Words on screen…", color = Faint) },
+            modifier = Modifier.weight(1f), shape = RoundedCornerShape(13.dp), textStyle = MaterialTheme.typography.bodyMedium)
+        Spacer(Modifier.width(8.dp))
+        ActionButton("Add text", { vm.addTimelineOverlay(com.tonesplat.studio.engine.OverlayKind.text, overlayText); overlayText = "" }, primary = true, enabled = overlayText.isNotBlank() && !ui.export.running)
+    }
+    Spacer(Modifier.height(6.dp))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf(
+            com.tonesplat.studio.engine.OverlayKind.star to "Star",
+            com.tonesplat.studio.engine.OverlayKind.bolt to "Bolt",
+            com.tonesplat.studio.engine.OverlayKind.splat to "Splat",
+            com.tonesplat.studio.engine.OverlayKind.ring to "Ring",
+        ).forEach { (kind, label) ->
+            Pill("+ $label", false, enabled = !ui.export.running) { vm.addTimelineOverlay(kind) }
+        }
+    }
+    timeline.overlays.forEach { o ->
+        Spacer(Modifier.height(6.dp))
+        Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = Color(0xFF1B1725), border = BorderStroke(1.dp, Hairline)) {
+            Row(Modifier.padding(horizontal = 11.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(if (o.kind == com.tonesplat.studio.engine.OverlayKind.text) "\"${o.text}\"" else o.kind.name, style = MaterialTheme.typography.bodySmall, color = Cream, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("${formatTime(o.startSec)} · ${o.kind.name}", style = MaterialTheme.typography.labelSmall, color = Muted)
+                TextButton(onClick = { vm.removeTimelineOverlay(o.id) }, enabled = !ui.export.running) { Text("REMOVE", style = MaterialTheme.typography.labelSmall, color = Coral) }
+            }
+        }
+    }
+
+    Spacer(Modifier.height(16.dp)); HorizontalDivider(color = Hairline); Spacer(Modifier.height(14.dp))
+    Text("EXPORT SHAPE & LENGTH", style = MaterialTheme.typography.labelSmall, color = Muted)
+    Selector("Export shape", com.tonesplat.studio.engine.TIMELINE_EXPORT_PRESETS.map { it.id to it.label }, timeline.exportPresetId) { id -> vm.setTimelineExportPreset(id) }
+    Selector(
+        "Length",
+        listOf(
+            com.tonesplat.studio.engine.TimelineLengthMode.s15.name to "15 seconds",
+            com.tonesplat.studio.engine.TimelineLengthMode.s30.name to "30 seconds",
+            com.tonesplat.studio.engine.TimelineLengthMode.s60.name to "60 seconds",
+            com.tonesplat.studio.engine.TimelineLengthMode.whole.name to "Whole song",
+        ),
+        timeline.lengthMode.name,
+    ) { v -> vm.setTimelineLengthMode(com.tonesplat.studio.engine.TimelineLengthMode.valueOf(v)) }
+    Spacer(Modifier.height(6.dp))
+    Text("The whole song is ${"%.1f".format(duration)} s. A shorter length trims the exported MP4 only; the preview still plays the full song.", style = MaterialTheme.typography.bodySmall, color = Faint)
+}
+
+// ---------------- Tab 2: Style ----------------
+
+@Composable
+private fun StyleTab(vm: StudioViewModel, project: StudioProject) {
+    val ui = vm.ui.value
+    val timeline = ensureTimeline(project.timeline, project.durationSec)
+    var presetName by rememberSaveable { mutableStateOf("") }
+    var showLayers by rememberSaveable { mutableStateOf(false) }
+    SectionHead("02 / STYLE", "Effects & looks", "Tap an effect to add it. Stack as many as you like: each one hits the beat in its own way. Presets change the base layers only.")
+    Text("BEAT EFFECTS — TAP TO ADD", style = MaterialTheme.typography.labelSmall, color = Muted)
+    Spacer(Modifier.height(6.dp))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        com.tonesplat.studio.engine.EFFECT_LIBRARY.forEach { entry ->
+            Pill("+ ${entry.label}", false, enabled = !ui.export.running) { vm.addTimelineEffect(entry.kind) }
+        }
+    }
+    timeline.effects.forEach { fx ->
+        val entry = com.tonesplat.studio.engine.EFFECT_LIBRARY.firstOrNull { it.kind == fx.kind }
+        Spacer(Modifier.height(8.dp))
+        Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp), color = Color(0xFF1B1725), border = BorderStroke(1.dp, if (fx.enabled) Hairline else Hairline.copy(alpha = 0.45f))) {
+            Column(Modifier.padding(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(entry?.label ?: fx.kind.name, style = MaterialTheme.typography.titleSmall, color = if (fx.enabled) Cream else Faint)
+                        Text(entry?.hint ?: "", style = MaterialTheme.typography.bodySmall, color = Faint)
+                    }
+                    Switch(checked = fx.enabled, onCheckedChange = { checked -> vm.toggleTimelineEffect(fx.id, checked) },
+                        colors = SwitchDefaults.colors(checkedThumbColor = Color(0xFF1A0A05), checkedTrackColor = Coral, uncheckedThumbColor = Muted, uncheckedTrackColor = Hairline))
+                }
+                LabeledSlider("Intensity", fx.intensity.toFloat(), 0f..1f, "${"%.0f".format(fx.intensity * 100)}%") { v ->
+                    vm.updateTimelineEffect(fx.id) { it.copy(intensity = v.toDouble()) }
+                }
+                LabeledSlider("Beat decay", fx.beatDecay.toFloat(), 0.5f..18f, "%.1f".format(fx.beatDecay)) { v ->
+                    vm.updateTimelineEffect(fx.id) { it.copy(beatDecay = v.toDouble()) }
+                }
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Pill("From here", false, enabled = !ui.export.running) { vm.spanTimelineEffect(fx.id, fromHere = true) }
+                    Pill("Whole song", false, enabled = !ui.export.running) { vm.spanTimelineEffect(fx.id, fromHere = false) }
+                    Pill("Remove", false, enabled = !ui.export.running) { vm.removeTimelineEffect(fx.id) }
+                }
+            }
+        }
+    }
+
+    Spacer(Modifier.height(16.dp)); HorizontalDivider(color = Hairline); Spacer(Modifier.height(12.dp))
+    Text("QUICK LOOKS", style = MaterialTheme.typography.labelSmall, color = Muted)
+    Spacer(Modifier.height(6.dp))
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        project.presets.forEach { preset ->
+            Pill(preset.name, preset.id == project.activePresetId, enabled = !ui.export.running) { vm.choosePreset(preset.id) }
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(value = presetName, onValueChange = { presetName = it.take(32) }, singleLine = true, placeholder = { Text("Look name", color = Faint) },
+            modifier = Modifier.weight(1f), shape = RoundedCornerShape(13.dp), textStyle = MaterialTheme.typography.bodyMedium)
+        Spacer(Modifier.width(8.dp))
+        ActionButton("Save look", { if (presetName.isNotBlank()) { vm.saveCurrentPreset(presetName); presetName = "" } }, enabled = presetName.isNotBlank() && !ui.export.running)
+    }
+
+    Spacer(Modifier.height(16.dp)); HorizontalDivider(color = Hairline); Spacer(Modifier.height(12.dp))
+    ToggleLine("Base layers (advanced)", showLayers, { showLayers = it }, "Impasto, ripples, splats, particles, feedback, camera, lyrics and colour emission.")
+    if (showLayers) {
+        Spacer(Modifier.height(6.dp))
+        project.layers.forEach { layer ->
+            LayerCard(vm, layer)
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+// ---------------- Help & files drawer ----------------
+
+@Composable
+private fun AttachmentRow(label: String, value: String, action: String, onClick: () -> Unit, enabled: Boolean = true) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(label.uppercase(), style = MaterialTheme.typography.labelSmall, color = Faint)
+            Text(value, style = MaterialTheme.typography.bodyMedium, color = Cream, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (action.isNotEmpty()) {
+            OutlinedButton(onClick = onClick, enabled = enabled, shape = RoundedCornerShape(11.dp), border = BorderStroke(1.dp, Coral.copy(alpha = 0.7f)),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 11.dp, vertical = 0.dp), modifier = Modifier.height(34.dp)) {
+                Text(action.uppercase(), style = MaterialTheme.typography.labelSmall, color = if (enabled) Coral else Faint)
+            }
+        }
+    }
+}
+
+@Composable
+private fun GuideStep(number: String, title: String, body: String) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+        Box(Modifier.size(24.dp).clip(CircleShape).background(Coral.copy(alpha = 0.18f)), contentAlignment = Alignment.Center) {
+            Text(number, style = MaterialTheme.typography.labelSmall, color = Coral)
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = Cream)
+            Text(body, style = MaterialTheme.typography.bodySmall, color = Muted)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GuideSheet(
+    vm: StudioViewModel, ui: StudioUiState, project: StudioProject?,
+    onDismiss: () -> Unit,
+    onPickAudio: () -> Unit, onPickArtwork: () -> Unit, onPickPhoto: () -> Unit, onPickVideo: () -> Unit,
+    onSaveBundle: () -> Unit, onOpenBundle: () -> Unit,
+    onRequestCamera: () -> Unit, onImportAsr: () -> Unit, onImportAligner: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = Panel, contentColor = Cream) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp).padding(bottom = 28.dp)) {
+            Text("HOW IT WORKS", style = MaterialTheme.typography.labelSmall, color = Coral)
+            Spacer(Modifier.height(6.dp))
+            GuideStep("1", "Add a song and a picture", "Tap Change audio and Change picture below. Your artwork stays as it is; effects sit on top.")
+            GuideStep("2", "Build the video", "On the Create tab, tap Add video or Add photo. Drag a clip block to move it. Drag its edges to trim it. Tap the clip to zoom, fade it, bring it to front, or move it to the start or end.")
+            GuideStep("3", "Pick a shape and render", "Choose 9:16 for Shorts, Reels or TikTok. Tap Render MP4 on the Export tab. The app checks every frame and the audio sync, then shows the file.")
+            Spacer(Modifier.height(12.dp)); HorizontalDivider(color = Hairline); Spacer(Modifier.height(12.dp))
+            Text("YOUR FILES", style = MaterialTheme.typography.labelSmall, color = Coral)
+            Spacer(Modifier.height(4.dp))
+            if (project == null) {
+                Text("Add a song and a picture to start. You can also open a saved .tsplat project below.", style = MaterialTheme.typography.bodySmall, color = Muted)
+                Spacer(Modifier.height(8.dp))
+                ActionButton("Change audio", onPickAudio, primary = true)
+                Spacer(Modifier.height(6.dp))
+                ActionButton("Change picture", onPickArtwork)
+            } else {
+                val tl = ensureTimeline(project.timeline, project.durationSec)
+                AttachmentRow("Song", ui.audioName ?: project.audioSidecarRef, "Change", onPickAudio, enabled = !ui.export.running)
+                AttachmentRow("Picture", ui.artworkName ?: project.sourceArtworkRef, "Change", onPickArtwork, enabled = !ui.export.running)
+                AttachmentRow("Video clips", "${tl.clips.count { it.isVideo }} on the timeline", "Add video", onPickVideo, enabled = !ui.export.running)
+                AttachmentRow("Photo clips", "${tl.clips.count { !it.isVideo }} on the timeline", "Add photo", onPickPhoto, enabled = !ui.export.running)
+                AttachmentRow(
+                    "Camera snapshot",
+                    if (project.cameraSnapshotRef != null) "Ready for export" else if (ui.cameraActive) "Camera is live" else "Not captured yet",
+                    if (ui.cameraActive) "Capture" else "Start camera",
+                    { if (ui.cameraActive) vm.captureCameraSnapshot() else onRequestCamera() },
+                    enabled = !ui.export.running,
+                )
+                AttachmentRow("Lyrics", "${project.lyricsTrack.events.size} lines, ${project.lyricsTrack.events.sumOf { it.words.size }} words", "", {})
+                if (ui.cameraError != null) Text(ui.cameraError!!, style = MaterialTheme.typography.bodySmall, color = Danger)
+            }
+            Spacer(Modifier.height(12.dp)); HorizontalDivider(color = Hairline); Spacer(Modifier.height(12.dp))
+            Text("PROJECT FILE", style = MaterialTheme.typography.labelSmall, color = Coral)
+            Spacer(Modifier.height(4.dp))
+            Text("One .tsplat file holds the song, picture, clips, effects, lyrics and timing. Open it here or in Web Studio.", style = MaterialTheme.typography.bodySmall, color = Muted)
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionButton("Save .tsplat", onSaveBundle, primary = true, enabled = project != null, modifier = Modifier.weight(1f))
+                ActionButton("Open .tsplat", onOpenBundle, modifier = Modifier.weight(1f))
+            }
+            Spacer(Modifier.height(12.dp)); HorizontalDivider(color = Hairline); Spacer(Modifier.height(12.dp))
+            Text("VOICE MODELS (OPTIONAL, OFFLINE)", style = MaterialTheme.typography.labelSmall, color = Coral)
+            Spacer(Modifier.height(4.dp))
+            ModelCard("SPEECH RECOGNIZER", ui.modelAsr?.summary ?: "No model installed", ui.modelAsr?.installed == true, "IMPORT MODEL FOLDER", onImportAsr, enabled = !ui.lyricsBusy)
+            Spacer(Modifier.height(8.dp))
+            ModelCard("FORCED ALIGNER", ui.modelAligner?.summary ?: "No model installed", ui.modelAligner?.installed == true, "IMPORT ALIGNER", onImportAligner, enabled = !ui.lyricsBusy)
+        }
+    }
+}
+
+// ---------------- Tab 3: Presets ----------------
 
 @Composable
 private fun PresetsTab(vm: StudioViewModel, project: StudioProject) {
     var presetName by rememberSaveable { mutableStateOf("") }
-    SectionHead("02 / LOOKS", "Preset deck", "Presets swap LayerModulation records only. Audio, artwork, lyrics, timing and GPU resources stay untouched while the renderer keeps running.")
+    SectionHead("03 / LOOKS", "Preset deck", "Presets swap LayerModulation records only. Audio, artwork, lyrics, timing and GPU resources stay untouched while the renderer keeps running.")
     project.presets.forEach { preset ->
         val active = preset.id == project.activePresetId
         Surface(
@@ -664,7 +1245,7 @@ private fun paramRange(kind: EffectKind, key: String): ClosedFloatingPointRange<
 
 @Composable
 private fun LayersTab(vm: StudioViewModel, project: StudioProject) {
-    SectionHead("03 / MODULATION", "Layer stack", "Each effect reads one LayerModulation record. Intensity, band source, blend mode, pin mask, flow speed, seed and export visibility are resolved once per frame — on WebGL2 and GLES3.")
+    SectionHead("04 / MODULATION", "Layer stack", "Each effect reads one LayerModulation record. Intensity, band source, blend mode, pin mask, flow speed, seed and export visibility are resolved once per frame — on WebGL2 and GLES3.")
     project.layers.forEach { layer ->
         LayerCard(vm, layer)
         Spacer(Modifier.height(8.dp))
@@ -735,7 +1316,7 @@ private fun LayerCard(vm: StudioViewModel, layer: LayerDefinition) {
 private fun LyricsTab(vm: StudioViewModel, ui: StudioUiState, project: StudioProject, onPickLyrics: () -> Unit, onExportLrc: () -> Unit, onExportJson: () -> Unit) {
     val track = project.lyricsTrack
     val wordCount = track.events.sumOf { it.words.size }
-    SectionHead("04 / PLAY-ALONG", "Lyrics & word highlight", "Decode audio → transcribe locally with sherpa-onnx → force-align when the fa-model is installed → word-level LRC/JSON events. The overlay is a removable lyric layer; exportVisible removes it from the MP4.")
+    SectionHead("03 / PLAY-ALONG", "Lyrics & word highlight", "Decode audio → transcribe locally with sherpa-onnx → force-align when the fa-model is installed → word-level LRC/JSON events. The overlay is a removable lyric layer; exportVisible removes it from the MP4.")
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Surface(Modifier.weight(1f), shape = RoundedCornerShape(14.dp), color = Color(0xFF1B1725), border = BorderStroke(1.dp, Hairline)) {
             Column(Modifier.padding(12.dp)) {
@@ -808,7 +1389,7 @@ private fun formatMs(ms: Double): String {
 @Composable
 private fun ExportTab(vm: StudioViewModel, ui: StudioUiState, project: StudioProject, context: Context) {
     val ex = ui.export
-    SectionHead("05 / RENDER", "Deterministic MP4 export", "Full audio is decoded to PCM, AudioFeatureFrame[] is precomputed, and frameIndex 0…N-1 steps at dt = 1/fps through the same shader graph as preview. MediaCodec encodes H.264 + AAC; MediaMuxer writes the MP4; MediaExtractor verifies every muxed frame timestamp and the frame count.")
+    SectionHead("04 / RENDER", "Deterministic MP4 export", "Full audio is decoded to PCM, AudioFeatureFrame[] is precomputed, and frameIndex 0…N-1 steps at dt = 1/fps through the same shader graph as preview. MediaCodec encodes H.264 + AAC; MediaMuxer writes the MP4; MediaExtractor verifies every muxed frame timestamp and the frame count.")
     Text("OUTPUT FORMAT", style = MaterialTheme.typography.labelSmall, color = Faint, modifier = Modifier.padding(bottom = 6.dp))
     Column(Modifier.fillMaxWidth()) {
         Selector("Resolution", listOf("1280x720" to "1280×720", "1920x1080" to "1920×1080", "1080x1920" to "1080×1920", "1080x1080" to "1080×1080"), "${project.exportSettings.width}x${project.exportSettings.height}") { v ->
